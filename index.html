@@ -17,7 +17,7 @@
   <script>
     (function () {
       const fs = localStorage.getItem('mw-fontsize');
-      if (fs) document.documentElement.style.fontSize = fs + 'px';
+      if (fs) { document.documentElement.style.fontSize = fs + 'px'; if (+fs > 16) document.documentElement.dataset.big = '1'; }
     })();
   </script>
 
@@ -53,8 +53,9 @@
       <div class="where">
         <label class="loc">
           <span class="sr-only">Location</span>
-          <select id="location-select"></select>
+          <span id="location-name" class="loc-name" aria-hidden="true"></span>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+          <select id="location-select"></select>
         </label>
         <span id="updated-at" class="updated"></span>
       </div>
@@ -103,8 +104,7 @@
           <button class="map-btn" data-map="windy" aria-pressed="false">Windy</button>
         </div>
         <div id="map-radar" class="mapbox">
-          <iframe id="radar-frame" title="Rain radar" loading="lazy" allowfullscreen
-            data-src="https://www.rainviewer.com/map.html?loc=40.9600,-73.5500,8&oCS=1&c=3&o=83&lm=1&layer=radar&sm=1&sn=1"></iframe>
+          <iframe id="radar-frame" title="Rain radar" loading="lazy" allowfullscreen></iframe>
         </div>
         <div id="map-windy" class="mapbox" hidden><div id="windy-mount"></div></div>
       </section>
