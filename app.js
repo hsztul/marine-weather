@@ -1256,7 +1256,15 @@ function boot() {
   });
   // PWA
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    const hadWorker = !!navigator.serviceWorker.controller;
+    // when a new version takes over, reload once so its files are the ones on screen
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadWorker && !window.__mwReloaded) { window.__mwReloaded = true; location.reload(); }
+    });
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => {
+      // an installed app can stay open for days, so look for a new version whenever it comes back
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) reg.update().catch(() => {}); });
+    }).catch(() => {});
   }
 }
 boot();
