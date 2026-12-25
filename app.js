@@ -9,7 +9,7 @@
    - NOAA Tides&Currents  (high/low tides + The Race/Plum Gut currents)
    ============================================================ */
 
-const NWS_UA = 'marine-weather (henry@sztul.com)'; // NWS asks for an identifying UA
+const NWS_UA = 'marine-weather-web/1.0 (Long Island Sound PWA)'; // NWS asks for an identifying UA; generic on purpose, no personal contact
 
 // Boating areas. Each preset drives the top-of-page conditions, NWS marine
 // zone, nearest tide station, and nearest predicting tidal-current station.
@@ -28,6 +28,7 @@ const TH = {
 
 let state = {
   loc: LOCATIONS[0],
+  tab: 'now',
   data: null,
   forecastZones: [],
 };
@@ -123,191 +124,424 @@ function ymd(d) {
 // NOAA returns "YYYY-MM-DD HH:MM" in local station time; parse as local clock time
 function parseNoaa(t) { return new Date(t.replace(' ', 'T')); }
 
-/* ---------------- rendering ---------------- */
-
-function statCard(label, value, unit, sub) {
-  return `<div class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-3">
-    <div class="text-[0.6875rem] uppercase tracking-wide text-slate-400 font-semibold">${label}</div>
-    <div class="mt-0.5 text-2xl font-bold leading-none">${value ?? '—'}<span class="text-sm font-medium text-slate-400 ml-1">${value != null ? unit : ''}</span></div>
-    ${sub ? `<div class="text-xs text-slate-500 dark:text-slate-400 mt-1">${sub}</div>` : ''}
-  </div>`;
+/* ---------------- shared bits ---------------- */
+const DIRWORD = { N: 'north', NE: 'northeast', E: 'east', SE: 'southeast', S: 'south', SW: 'southwest', W: 'west', NW: 'northwest' };
+const compass8 = (deg) => ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round((((deg % 360) + 360) % 360) / 45) % 8];
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const CHEV = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>';
+const FISH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12c3-5 9-6 14-1l4-3v8l-4-3c-5 5-11 4-14-1z"/></svg>';
+const arrowSvg = (deg) => deg == null ? '' :
+  `<svg viewBox="-15 -15 30 30" style="transform:rotate(${Math.round(deg) + 180}deg)" aria-hidden="true"><path d="M0 11V-9M-6 -3L0 -10L6 -3"/></svg>`;
+const starCount = (p) => (p >= 74 ? 5 : p >= 64 ? 4 : p >= 55 ? 3 : p >= 45 ? 2 : 1); // ~45 poor, ~60 decent, ~72 good, ~82 excellent
+const dots = (n) => `<span class="dots" role="img" aria-label="${n} of 5">${[0, 1, 2, 3, 4].map((i) => `<i${i < n ? ' class="on"' : ''}></i>`).join('')}</span>`;
+const isRain = (c) => c != null && ((c >= 51 && c <= 67) || (c >= 80 && c <= 82) || c >= 95);
+const isSnow = (c) => c != null && ((c >= 71 && c <= 77) || c === 85 || c === 86);
+const isFog = (c) => c === 45 || c === 48;
+function skyWord(code, cloud, night) {
+  if (isRain(code)) return code >= 95 ? 'thunderstorms' : 'rain';
+  if (isSnow(code)) return 'snow';
+  if (isFog(code)) return 'fog';
+  if (cloud == null) return '';
+  return cloud >= 85 ? 'overcast' : cloud >= 60 ? 'cloudy' : cloud >= 25 ? 'partly cloudy' : night ? 'clear' : 'sunny';
+}
+// One plain-English line for a snapshot { wind, dir, wave, code }.
+function describe(s) {
+  if (s.wind == null) return 'Conditions unavailable.';
+  const w = s.wind, ft = s.wave, dw = s.dir != null ? DIRWORD[compass8(s.dir)] : '';
+  const sea = ft == null ? '' : ft < 0.5 ? 'Glassy water' : ft < 1.5 ? 'Light chop' : ft < 3 ? 'Moderate chop' : ft < 5 ? 'Steep chop' : 'Rough seas';
+  const air = w < 4 ? 'calm air' : w < 8 ? `light ${dw} air` : w < 13 ? `gentle ${dw} breeze` : w < 18 ? `moderate ${dw} breeze`
+    : w < 22 ? `fresh ${dw} breeze` : w < 28 ? `strong ${dw} wind` : `${dw} gale`;
+  const wx = isRain(s.code) ? (s.code >= 95 ? ' Thunderstorms.' : ' Rain.') : isSnow(s.code) ? ' Snow.' : isFog(s.code) ? ' Fog.' : '';
+  const line = (sea ? sea + ', ' + air : air.trim()).replace(/\s+/g, ' ').trim();
+  return line[0].toUpperCase() + line.slice(1) + '.' + wx;
+}
+// index of the Open-Meteo hourly slot nearest `ms`
+function hourIndex(om, ms) {
+  if (!om || !om.hourly) return -1;
+  let best = -1, bd = Infinity;
+  om.hourly.time.forEach((t, i) => { const dd = Math.abs(new Date(t).getTime() - ms); if (dd < bd) { bd = dd; best = i; } });
+  return best;
+}
+function sunFor(ms, loc) {
+  const dt = new Date(ms);
+  return sunTimes(new Date(dt.getFullYear(), dt.getMonth(), dt.getDate(), 12), loc.lat, loc.lon);
 }
 
+/* ---------------- the living scene ----------------
+   Sky, sun/moon, rain and sea are painted from a snapshot
+   { wind, gust, wave, cloud, code, ms } — the current conditions on Now,
+   or whichever hour is under the finger on the 48 h timeline. */
+const PAL = {
+  calm:   { sky: ['#07304f', '#0f5878', '#2a7f9a'], sea: ['#2b86a0', '#156a88', '#0c4e6b', '#052a40'] },
+  breezy: { sky: ['#0b2c5e', '#1c5596', '#3f7db5'], sea: ['#3a78b0', '#215f99', '#12447a', '#07224a'] },
+  storm:  { sky: ['#14181f', '#272e3a', '#4a525f'], sea: ['#56616e', '#3a4552', '#27313d', '#0c1117'] },
+  golden: { sky: ['#1a2548', '#4d3559', '#a3564f'], sea: ['#6b4a60', '#3f3554', '#262a4a', '#0b1028'] },
+  night:  { sky: ['#04070f', '#0a1426', '#14263f'], sea: ['#16304a', '#0e2238', '#081828', '#03080f'] },
+};
+function mixHex(a, b, t) {
+  const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16);
+  const ch = (sh) => Math.round(((pa >> sh) & 255) + (((pb >> sh) & 255) - ((pa >> sh) & 255)) * t);
+  return '#' + ((1 << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).slice(1);
+}
+const mixPal = (a, b, t) => ({ sky: a.sky.map((c, i) => mixHex(c, b.sky[i], t)), sea: a.sea.map((c, i) => mixHex(c, b.sea[i], t)) });
+// 0 = flat calm … 1 = at/over the no-go thresholds
+function severity(s) {
+  const raw = Math.max((s.wind || 0) / TH.windRed, (s.gust || 0) / (TH.gustRed * 1.3), (s.wave || 0) / TH.waveRed);
+  return clamp01((raw - 0.2) / 0.7);
+}
+function wavePath(y0, amp, cycles, phase, steep, open) {
+  let d = '';
+  for (let x = 0; x <= 2000; x += 10) {
+    const t = (x / 1000) * 2 * Math.PI * cycles + phase;
+    const y = y0 - amp * (Math.sin(t) + steep * 0.35 * Math.sin(2 * t + 1.3));
+    d += (d ? ' L' : 'M') + x + ' ' + y.toFixed(1);
+  }
+  return open ? d : d + ' L2000 600 L0 600 Z';
+}
+function paintScene(s) {
+  if (!s || s.wind == null) return;
+  const ms = s.ms || Date.now(), sun = sunFor(ms, state.loc), t = severity(s);
+  const day = ms > sun.sunrise && ms < sun.sunset;
+  const glow = Math.max(triWin(ms, sun.sunrise, 45 * 60000, 75 * 60000), triWin(ms, sun.sunset, 75 * 60000, 45 * 60000));
+  const wet = isRain(s.code) || isSnow(s.code);
+  const gloom = wet ? 0.55 : s.cloud >= 85 ? 0.3 : 0;
+  let pal = t < 0.5 ? mixPal(PAL.calm, PAL.breezy, t * 2) : mixPal(PAL.breezy, PAL.storm, (t - 0.5) * 2);
+  pal = mixPal(pal, PAL.storm, gloom * (1 - t));
+  pal = mixPal(pal, PAL.golden, glow * (1 - t) * (1 - gloom));
+  const nightAmt = day ? 0 : 1 - glow;
+  pal = mixPal(pal, PAL.night, nightAmt * 0.85);
+
+  $('sky').style.background = `linear-gradient(180deg, ${pal.sky[0]} 0%, ${pal.sky[1]} 42%, ${pal.sky[2]} 100%)`;
+  $('wave1').setAttribute('fill', pal.sea[0]);
+  $('wave2').setAttribute('fill', pal.sea[1]);
+  $('deep-a').setAttribute('stop-color', pal.sea[2]);
+  $('deep-b').setAttribute('stop-color', pal.sea[3]);
+  const scene = $('scene');
+  scene.style.setProperty('--sea-floor', pal.sea[3]);
+  document.body.style.background = pal.sea[3];
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', pal.sky[0]);
+
+  // sea state: amplitude from wave height, steepness and speed from wind
+  const ft = s.wave != null ? s.wave : s.wind * 0.12;
+  const amp = Math.min(34, 3 + ft * 5.2), steep = clamp01((s.wind - 8) / 14), more = t > 0.6 ? 1 : 0;
+  $('wave1').setAttribute('d', wavePath(50, amp * 0.7, 2 + more, 0.4, steep));
+  $('wave2').setAttribute('d', wavePath(78, amp * 0.9, 3 + more, 2.1, steep));
+  $('wave3').setAttribute('d', wavePath(112, amp, 4 + more, 4.0, steep));
+  $('foam').setAttribute('d', wavePath(78, amp * 0.9, 3 + more, 2.1, steep, true));
+  $('foam').setAttribute('stroke-opacity', (steep * 0.55).toFixed(2));
+  scene.style.setProperty('--swell', (0.6 + s.wind / 10).toFixed(2));
+
+  // sun by day (arcing over the water), moon by night
+  const orb = $('orb'), clearish = 1 - clamp01(gloom * 2.2);
+  if (day || glow > 0.5) {
+    const f = clamp01((ms - sun.sunrise) / (sun.sunset - sun.sunrise));
+    orb.style.top = (35 - Math.sin(Math.PI * f) * 20) + 'vh';
+    orb.style.background = glow > 0.2 ? '#ffd9a0' : '#fff3cf';
+    orb.style.boxShadow = '0 0 5rem 2.5rem rgba(255,225,166,0.35)';
+    orb.style.opacity = (0.95 * clearish).toFixed(2);
+  } else {
+    orb.style.top = '17vh';
+    orb.style.background = '#e6edf5';
+    orb.style.boxShadow = '0 0 3rem 1rem rgba(230,237,245,0.18)';
+    orb.style.opacity = (0.85 * clearish * (s.cloud >= 85 ? 0 : 1)).toFixed(2);
+  }
+  $('stars').style.opacity = (nightAmt * (s.cloud >= 60 || wet ? 0.15 : 0.9)).toFixed(2);
+  $('rain').style.opacity = wet ? 1 : 0;
+}
+
+/* ---------------- Now ---------------- */
+function renderHero(d) {
+  const has = d && d.wind != null;
+  $('hero').innerHTML = `
+    <div class="label">Wind</div>
+    <div class="hero-row">
+      <div class="hero-num${has ? '' : ' skeleton'}">${has ? round(d.wind) : '–'}</div>
+      <div class="hero-side">
+        <div class="hero-dir">${has ? arrowSvg(d.windDir) : ''}<span>${has && d.windDir != null ? compass(d.windDir) : ''}</span></div>
+        <div class="hero-sub">knots${has && d.gust != null ? ` · gusts <b class="strong">${round(d.gust)}</b>` : ''}</div>
+      </div>
+    </div>
+    <p class="hero-line">${has ? esc(describe({ wind: d.wind, dir: d.windDir, wave: d.wave, code: d.code })) : (d ? 'Wind data unavailable.' : 'Reading the water…')}</p>`;
+}
+
+function chip(label, value, unit, sub, level) {
+  return `<div class="chip${level ? ' ' + level : ''}"><div class="label">${label}</div>
+    <b>${value ?? '–'}${value != null && unit ? `<small> ${unit}</small>` : ''}</b><span>${esc(sub || '')}</span></div>`;
+}
 function renderNow(d) {
-  const arrow = d.windDir != null
-    ? `<span class="inline-block" style="transform:rotate(${d.windDir + 180}deg)">↑</span> ${compass(d.windDir)}`
-    : '';
+  const waveLvl = d.wave >= TH.waveRed ? 'bad' : d.wave >= TH.waveYel ? 'warn' : '';
+  const visLvl = d.visNm == null ? '' : d.visNm <= TH.visRedNm ? 'bad' : d.visNm <= TH.visYelNm ? 'warn' : '';
   $('now-grid').innerHTML = [
-    statCard('Wind', round(d.wind), 'kt', d.gust != null ? `Gusts ${round(d.gust)} kt` : ''),
-    statCard('Direction', d.windDir != null ? compass(d.windDir) : '—', '', `from ${d.windDir ?? '—'}°`),
-    statCard('Seas', round(d.wave, 1), 'ft', d.wavePeriod ? `${round(d.wavePeriod, 1)} s period` : 'no model data'),
-    statCard('Visibility', d.visNm != null ? round(d.visNm, 1) : '—', 'nm', d.visNm != null && d.visNm < 3 ? 'reduced' : 'clear'),
-    statCard('Water', round(d.waterF), '°F', d.waterSrc ? (d.waterSrc === 'model' ? 'model est.' : 'obs · ' + d.waterSrc) : ''),
-    statCard('Air', round(d.airF), '°F', ''),
+    chip('Seas', round(d.wave, 1), 'ft', d.wavePeriod ? `${round(d.wavePeriod)} s period` : 'no model data', waveLvl),
+    chip('Vis', d.visNm != null ? round(Math.min(d.visNm, 10), d.visNm < 3 ? 1 : 0) + (d.visNm > 10 ? '+' : '') : null, 'nm', visLvl ? 'reduced' : 'clear', visLvl),
+    chip('Water', d.waterF != null ? round(d.waterF) + '°' : null, '', d.waterSrc ? (d.waterSrc === 'model' ? 'model est.' : d.waterSrc) : ''),
+    chip('Air', d.airF != null ? round(d.airF) + '°' : null, '', skyWord(d.code, d.cloud, d.night)),
   ].join('');
 }
 
 function renderAlerts(alerts) {
   const wrap = $('alerts');
   if (!alerts.length) { wrap.innerHTML = ''; return; }
-
   const isWarn = (a) => /warning/i.test(a.event);
-  const hasWarning = alerts.some(isWarn);
-  const color = hasWarning ? 'bg-red-600' : 'bg-amber-500';
   const top = alerts.find(isWarn) || alerts[0];
   const n = alerts.length;
-
+  const until = top.ends || top.expires;
+  const untilTxt = until ? 'until ' + new Date(until).toLocaleString([], { weekday: 'short', hour: 'numeric' }) : '';
   const items = alerts.map((a) => {
-    const edge = isWarn(a) ? 'border-red-500' : 'border-amber-400';
-    const desc = (a.description || '').trim().replace(/\n{3,}/g, '\n\n').replace(/\n/g, '<br>');
-    return `<div class="rounded-xl bg-white dark:bg-slate-800 ring-1 ring-black/5 dark:ring-white/10 border-l-4 ${edge} px-3 py-2">
-      <div class="font-bold text-sm">${a.event}</div>
-      <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">${(a.headline || '').replace(/\s+/g, ' ')}</div>
-      ${desc ? `<div class="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">${desc}</div>` : ''}
-    </div>`;
+    const desc = esc((a.description || '').trim()).replace(/\n{3,}/g, '\n\n').replace(/\n/g, '<br>');
+    return `<div class="card deep alert-item"><h3>${esc(a.event)}</h3>
+      <p>${esc((a.headline || '').replace(/\s+/g, ' '))}</p>${desc ? `<p>${desc}</p>` : ''}</div>`;
   }).join('');
-
   wrap.innerHTML = `
-    <button id="alerts-toggle" class="w-full ${color} text-white rounded-2xl px-4 py-3 shadow-sm flex items-center gap-3 active:scale-[0.99] transition">
-      <span class="flex items-center gap-2 font-bold text-sm min-w-0 flex-1">
-        <span class="shrink-0">⚠ ${n} active ${n === 1 ? 'alert' : 'alerts'}</span>
-        <span class="font-normal opacity-90 truncate">· ${top.event}</span>
-      </span>
-      <svg id="alerts-chevron" viewBox="0 0 24 24" class="h-5 w-5 shrink-0 transition-transform" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+    <button id="alerts-toggle" class="alert-pill${alerts.some(isWarn) ? ' warning' : ''}" aria-expanded="false">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.5"/></svg>
+      <span class="grow">${esc(top.event)}${n > 1 ? ` +${n - 1} more` : ''}</span>
+      <span style="font-weight:400;white-space:nowrap">${untilTxt}</span>
+      <span class="chev" style="display:flex;width:1.1rem">${CHEV}</span>
     </button>
-    <div id="alerts-detail" class="hidden space-y-2 mt-2">${items}</div>`;
-
-  $('alerts-toggle').addEventListener('click', () => {
-    const nowHidden = $('alerts-detail').classList.toggle('hidden');
-    $('alerts-chevron').style.transform = nowHidden ? '' : 'rotate(180deg)';
+    <div id="alerts-detail" hidden>${items}</div>`;
+  $('alerts-toggle').addEventListener('click', (e) => {
+    const open = $('alerts-detail').hidden;
+    $('alerts-detail').hidden = !open;
+    e.currentTarget.setAttribute('aria-expanded', String(open));
   });
 }
 
-function renderTides(preds, loc) {
-  const now = new Date();
-  const all = preds.map((p) => ({ when: parseNoaa(p.t), type: p.type, v: parseFloat(p.v) })).filter((p) => p.when > now);
-  if (!all.length) {
-    $('tides-card').innerHTML = `<div class="text-[0.6875rem] uppercase tracking-wide text-slate-400 font-semibold mb-1">Tides · ${loc.tideName}</div><div class="text-sm text-slate-400">Tide data unavailable</div>`;
+function winTime(w) { return `${fmtTime(new Date(w.start))} – ${fmtTime(new Date(w.end + 3600000))}`; }
+function winReasons(w, n) {
+  let rs = [...w.reasons].filter((r) => r !== 'too windy');
+  if (rs.includes('dawn') || rs.includes('dusk')) rs = rs.filter((r) => r !== 'night'); // dawn/dusk supersede night
+  return rs.slice(0, n).join(' · ') || 'favorable mix';
+}
+const biteDay = (ms) => { const l = dayLabel(ms); return l === 'Today' || l === 'Tomorrow' ? l.toLowerCase() : l; };
+function renderBite(f) {
+  const best = f && f.windows[0];
+  $('bite-card').innerHTML = `<button id="bite-btn" class="card bite">${FISH}
+      <span class="grow">${best
+        ? `<span class="t">Best bite ${biteDay(best.start)} ${winTime(best)}</span><br><span class="s">${esc(winReasons(best, 3))}</span>`
+        : `<span class="t">No standout bite in the next 48 h</span><br><span class="s" style="text-transform:none">Fish moving water around the tide changes</span>`}</span>
+      ${dots(best ? starCount(best.peak) : 1)}</button>`;
+  $('bite-btn').addEventListener('click', () => showTab('hourly'));
+}
+
+// Smooth tide curve through the NOAA high/low predictions (cosine between turns).
+function tideModel(preds) {
+  const ev = (preds || []).map((p) => ({ t: parseNoaa(p.t).getTime(), type: p.type, v: parseFloat(p.v) })).sort((a, b) => a.t - b.t);
+  const pts = ev.length >= 2 ? [{ t: ev[0].t - 6.21 * 3600000, v: ev[1].v }, ...ev] : ev; // phantom turn before the first
+  const at = (ms) => {
+    for (let k = 0; k < pts.length - 1; k++) if (ms >= pts[k].t && ms <= pts[k + 1].t) {
+      const f = (ms - pts[k].t) / (pts[k + 1].t - pts[k].t);
+      return pts[k].v + (pts[k + 1].v - pts[k].v) * (1 - Math.cos(Math.PI * f)) / 2;
+    }
+    return null;
+  };
+  return { ev, at };
+}
+function durTxt(ms) { const m = Math.round(ms / 60000); return (m >= 60 ? Math.floor(m / 60) + ' h ' : '') + (m % 60) + ' m'; }
+
+function renderTides(preds, cp, loc) {
+  const card = $('tides-card'), now = Date.now(), tm = tideModel(preds);
+  const next = tm.ev.filter((e) => e.t > now);
+  const sun = sunFor(now, loc);
+  const left = sun.sunset > now && now > sun.sunrise ? ((sun.sunset - now) / 3600000).toFixed(1) + ' h of light left'
+    : now <= sun.sunrise ? 'before sunrise' : 'after sunset';
+  const sunRow = `<div class="row rule small"><span>Sunrise ${fmtTime(new Date(sun.sunrise))} · Sunset ${fmtTime(new Date(sun.sunset))}</span><span>${left}</span></div>`;
+  if (!next.length) {
+    card.innerHTML = `<div class="label">Tide · ${esc(loc.tideName)}</div><p class="small">Tide data unavailable</p>${sunRow}`;
     return;
   }
-  const row = (p) => `<div class="flex items-center justify-between py-1">
-      <span class="text-sm">${p.type === 'H' ? '🔺 High' : '🔻 Low'}</span>
-      <span class="text-sm font-medium">${fmtTime(p.when)}</span>
-      <span class="text-xs text-slate-400">${p.v.toFixed(1)} ft</span>
-    </div>`;
-  const compact = all.slice(0, 4).map(row).join('');
+  // curve: 3 h back to 21 h ahead
+  const W = 318, t0 = now - 3 * 3600000, span = 24 * 3600000, X = (ms) => ((ms - t0) / span) * W;
+  const samples = [];
+  for (let ms = t0; ms <= t0 + span; ms += 15 * 60000) { const v = tm.at(ms); if (v != null) samples.push({ ms, v }); }
+  const vs = samples.map((p) => p.v), lo = Math.min(...vs), hi = Math.max(...vs), Y = (v) => 58 - ((v - lo) / Math.max(0.1, hi - lo)) * 50;
+  const line = samples.map((p, i) => (i ? 'L' : 'M') + X(p.ms).toFixed(1) + ' ' + Y(p.v).toFixed(1)).join(' ');
+  const area = samples.length ? `${line} L${X(samples[samples.length - 1].ms).toFixed(1)} 62 L${X(samples[0].ms).toFixed(1)} 62 Z` : '';
+  const nowV = tm.at(now);
+  let lastX = -99;
+  const labels = next.filter((e) => e.t < t0 + span).map((e) => {
+    const x = Math.max(44, Math.min(W - 44, X(e.t)));
+    if (x - lastX < 92) return '';
+    lastX = x;
+    return `<text x="${x.toFixed(0)}" y="82" text-anchor="middle">${e.type === 'H' ? 'High' : 'Low'} ${fmtTime(new Date(e.t))}</text>`;
+  }).join('');
+  const rising = next[0].type === 'H';
+  const status = `${rising ? 'Rising' : 'Falling'} · ${rising ? 'high' : 'low'} in ${durTxt(next[0].t - now)}`;
 
-  // 7-day view grouped by day
+  // tidal current: next two predicted events (in western LIS flood sets W, ebb sets E)
+  const cur = (cp || []).map((c) => ({ when: parseNoaa(c.Time), type: c.Type, vel: c.Velocity_Major })).filter((c) => c.when > now).slice(0, 2)
+    .map((c) => (c.type === 'slack' ? 'Slack' : `${c.type === 'flood' ? 'Flood' : 'Ebb'} ${Math.abs(c.vel).toFixed(1)} kt, sets ${c.type === 'flood' ? 'W' : 'E'}`) + ' ' + fmtTime(c.when));
+  const curRow = cur.length ? `<div class="row rule small"><span>Current · ${esc(cur[0])}</span><span>${esc(cur[1] || '')}</span></div>` : '';
+
+  const evRow = (e) => `<div class="row"><span>${e.type === 'H' ? 'High' : 'Low'}</span><span class="strong">${fmtTime(new Date(e.t))}</span><span>${e.v.toFixed(1)} ft</span></div>`;
   const byDay = {};
-  all.forEach((p) => { const k = p.when.toDateString(); (byDay[k] = byDay[k] || []).push(p); });
+  next.forEach((e) => { const k = new Date(e.t).toDateString(); (byDay[k] = byDay[k] || []).push(e); });
   const week = Object.keys(byDay).slice(0, 7).map((k) => {
     const evs = byDay[k];
-    return `<div class="mt-3 first:mt-2">
-      <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-0.5">${dayLabel(evs[0].when.getTime())} <span class="font-normal text-slate-400">${evs[0].when.toLocaleDateString([], { month: 'short', day: 'numeric' })}</span></div>
-      ${evs.map(row).join('')}</div>`;
+    return `<h4>${dayLabel(evs[0].t)} <span style="font-weight:300">${new Date(evs[0].t).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span></h4>${evs.map(evRow).join('')}`;
   }).join('');
 
-  $('tides-card').innerHTML = `
-    <div class="text-[0.6875rem] uppercase tracking-wide text-slate-400 font-semibold mb-1">Tides · ${loc.tideName}</div>
-    <div id="tides-compact">${compact}</div>
-    <div id="tides-week" class="hidden">${week}</div>
-    <button id="tides-toggle" class="text-xs font-medium text-blue-600 dark:text-blue-400 mt-2 flex items-center gap-1">
-      <span id="tides-toggle-label">7-day tides</span>
-      <svg id="tides-chevron" viewBox="0 0 24 24" class="h-4 w-4 transition-transform" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
-    </button>`;
-  $('tides-toggle').addEventListener('click', () => {
-    const showWeek = $('tides-week').classList.toggle('hidden') === false;
-    $('tides-compact').classList.toggle('hidden', showWeek);
-    $('tides-toggle-label').textContent = showWeek ? 'Next tides' : '7-day tides';
-    $('tides-chevron').style.transform = showWeek ? 'rotate(180deg)' : '';
+  card.innerHTML = `
+    <div class="row"><span class="label">Tide · ${esc(loc.tideName)}</span><span class="small strong">${status}</span></div>
+    <svg class="tide-svg" viewBox="0 0 ${W} 86" role="img" aria-label="Tide curve for the next day. ${status}">
+      <path d="${area}" fill="#fff" fill-opacity="0.16"/>
+      <path d="${line}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+      ${nowV != null ? `<line x1="${X(now).toFixed(1)}" y1="4" x2="${X(now).toFixed(1)}" y2="62" stroke="#fff" stroke-opacity="0.5" stroke-dasharray="2 3"/>
+      <circle cx="${X(now).toFixed(1)}" cy="${Y(nowV).toFixed(1)}" r="5.5" fill="#5ee6c8" stroke="#fff" stroke-width="2"/>` : ''}
+      ${labels}
+    </svg>
+    ${curRow}${sunRow}
+    <button id="tides-toggle" class="link" aria-expanded="false">7-day tides ${CHEV}</button>
+    <div id="tides-week" class="tide-week" hidden>${week}</div>`;
+  $('tides-toggle').addEventListener('click', (e) => {
+    const open = $('tides-week').hidden;
+    $('tides-week').hidden = !open;
+    e.currentTarget.setAttribute('aria-expanded', String(open));
   });
 }
 
-function renderCurrents(cp, loc) {
-  const card = $('currents-card');
-  const now = new Date();
-  const next = (cp || []).map((c) => ({ when: parseNoaa(c.Time), type: c.Type, vel: c.Velocity_Major }))
-    .filter((c) => c.when > now).slice(0, 4);
-  if (!next.length) { card.classList.add('hidden'); return; } // no local prediction → hide entirely
-  card.classList.remove('hidden');
-  const items = next.map((c) => {
-    const label = c.type === 'slack' ? 'Slack water'
-      : c.type === 'flood' ? `Flood ${Math.abs(c.vel).toFixed(1)} kt`
-      : `Ebb ${Math.abs(c.vel).toFixed(1)} kt`;
-    // In western LIS, flood sets W/SW, ebb sets E/NE
-    const dir = c.type === 'flood' ? 'sets W' : c.type === 'ebb' ? 'sets E' : '';
-    return `<div class="flex items-center justify-between py-1">
-      <span class="text-sm">${label} <span class="text-slate-400 text-xs">${dir}</span></span>
-      <span class="text-sm font-medium">${fmtTime(c.when)}</span></div>`;
-  }).join('');
-  card.innerHTML = `
-    <div class="text-[0.6875rem] uppercase tracking-wide text-slate-400 font-semibold mb-1">Tidal Current · ${loc.currentName || 'Local'}</div>
-    ${items}`;
-}
-
-function renderSun(loc) {
-  const today = new Date();
-  // anchor to local noon so we always get today's sun (sunTimes snaps to the
-  // nearest solar noon, which returns yesterday's times in the early morning)
-  const { sunrise, sunset } = sunTimes(new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12), loc.lat, loc.lon);
-  const now = today.getTime();
-  const daylight = (sunset - sunrise) / 3600000;
-  const remaining = sunset > now ? (sunset - now) / 3600000 : 0;
-  $('sun-card').innerHTML = `
-    <div class="text-[0.6875rem] uppercase tracking-wide text-slate-400 font-semibold mb-1">Daylight</div>
-    <div class="flex items-center justify-between py-1"><span class="text-sm">🌅 Sunrise</span><span class="text-sm font-medium">${fmtTime(new Date(sunrise))}</span></div>
-    <div class="flex items-center justify-between py-1"><span class="text-sm">🌇 Sunset</span><span class="text-sm font-medium">${fmtTime(new Date(sunset))}</span></div>
-    <div class="text-xs text-slate-400 mt-1">${daylight.toFixed(1)} h of daylight${remaining > 0 ? ` · ${remaining.toFixed(1)} h left` : ' · after sunset'}</div>`;
-}
-
-/* ---------------- 48h hourly strip ---------------- */
-function renderHourly(om, marine, fishing) {
-  const fScore = (fishing && fishing.scoreByMs) || {};
-  const h = om.hourly;
-  if (!h) { $('hourly-content').innerHTML = '<div class="text-slate-400 text-sm">Hourly data unavailable</div>'; return; }
+/* ---------------- 48 h timeline ----------------
+   Time runs left to right; each row is one thing you care about. The wind
+   ribbon's thickness is the wind speed (pale halo = gusts) and it turns
+   amber/red past the caution/no-go gust thresholds. Drag to look ahead —
+   the readout, the headline and the scene behind all follow the cursor. */
+function buildTimeline(om, marine, tides, fishing) {
+  if (!om || !om.hourly) return null;
+  const h = om.hourly, now = Date.now(), tm = tideModel(tides), score = (fishing && fishing.scoreByMs) || {};
   const waveByTime = {};
   if (marine && marine.hourly) marine.hourly.time.forEach((t, i) => { waveByTime[t] = marine.hourly.wave_height[i]; });
+  const hours = h.time.map((t, i) => ({ ms: new Date(t).getTime(), i })).filter((o) => o.ms > now - 3600000).slice(0, 49).map((o) => ({
+    ms: o.ms, wind: h.wind_speed_10m[o.i], gust: h.wind_gusts_10m[o.i], dir: h.wind_direction_10m[o.i],
+    wave: waveByTime[h.time[o.i]], pop: h.precipitation_probability[o.i] || 0,
+    cloud: h.cloud_cover ? h.cloud_cover[o.i] : null, code: h.weather_code ? h.weather_code[o.i] : null,
+    tide: tm.at(o.ms), score: score[o.ms],
+  }));
+  return hours.length > 1 ? { hours, tm } : null;
+}
 
-  const now = Date.now();
-  const idx = h.time.map((t, i) => ({ t: new Date(t).getTime(), i }))
-    .filter((o) => o.t >= now - 3600000).slice(0, 48).filter((_, i) => i % 3 === 0); // every 3h, 48h out
+function renderHourly(tl) {
+  const el = $('hourly-content');
+  state.tl = tl; state.tlIndex = 0;
+  if (!tl) { el.innerHTML = '<div class="card muted center">Hourly data unavailable</div>'; return; }
+  const H = tl.hours, n = H.length - 1, W = 350, X = (i) => (i / n) * W;
+  const nums = (k) => H.map((o) => o[k]).filter((v) => v != null);
+  const maxGust = Math.max(12, ...nums('gust')), kW = Math.min(0.62, 22 / maxGust);
+  const waves = nums('wave'), maxWave = Math.max(1, ...waves), kS = 30 / maxWave;
+  const tv = nums('tide'), tLo = Math.min(...tv), tHi = Math.max(...tv), TY = (v) => 200 - ((v - tLo) / Math.max(0.1, tHi - tLo)) * 34;
+  const band = (key) => {
+    let top = '', bot = '';
+    H.forEach((o, i) => { const t = (o[key] || 0) * kW; top += (i ? ' L' : 'M') + X(i).toFixed(1) + ' ' + (38 - t).toFixed(1); bot = ' L' + X(i).toFixed(1) + ' ' + (38 + t).toFixed(1) + bot; });
+    return top + bot + ' Z';
+  };
+  const stops = H.map((o, i) => `<stop offset="${(i / n).toFixed(4)}" stop-color="${o.gust >= TH.gustRed ? '#ff8a75' : o.gust >= TH.gustYel ? '#ffb547' : '#ffffff'}"/>`).join('');
+  let seas = '';
+  if (waves.length) {
+    seas = 'M0 116';
+    H.forEach((o, i) => { seas += ' L' + X(i).toFixed(1) + ' ' + (116 - (o.wave || 0) * kS).toFixed(1); });
+    seas += ` L${W} 116 Z`;
+  }
+  const rain = H.map((o, i) => o.pop >= 10 ? `<rect x="${(X(i) - 2.4).toFixed(1)}" y="${(148 - o.pop * 0.14).toFixed(1)}" width="4.8" height="${(o.pop * 0.14).toFixed(1)}" fill="#9ad4ff" fill-opacity="${o.pop >= 50 ? 0.95 : 0.55}"/>` : '').join('');
+  let tide = '';
+  H.forEach((o, i) => { if (o.tide != null) tide += (tide ? ' L' : 'M') + X(i).toFixed(1) + ' ' + TY(o.tide).toFixed(1); });
+  const bites = H.map((o, i) => o.score >= 52 ? `<rect x="${(X(i) - 3.7).toFixed(1)}" y="213" width="7.4" height="12" fill="#5ee6c8" fill-opacity="${o.score >= 64 ? 1 : 0.5}"/>` : '').join('');
+  // night shading + axis labels
+  let nights = '', axis = '';
+  const t0 = H[0].ms, span = H[n].ms - t0, XT = (ms) => Math.max(0, Math.min(W, ((ms - t0) / span) * W));
+  for (let dms = t0 - M_DAYMS; dms <= H[n].ms + M_DAYMS; dms += M_DAYMS) {
+    const a = sunFor(dms, state.loc).sunset, b = sunFor(dms + M_DAYMS, state.loc).sunrise, x1 = XT(a), x2 = XT(b);
+    if (x2 > x1) nights += `<rect x="${x1.toFixed(1)}" y="0" width="${(x2 - x1).toFixed(1)}" height="236" fill="#000" fill-opacity="0.22"/>`;
+  }
+  H.forEach((o, i) => {
+    const d = new Date(o.ms), hr = d.getHours();
+    if (i === 0 || (hr !== 0 && hr !== 12) || X(i) < 34 || X(i) > W - 16) return;
+    axis += `<line x1="${X(i).toFixed(1)}" y1="236" x2="${X(i).toFixed(1)}" y2="240" stroke="#fff"/>
+      <text x="${X(i).toFixed(1)}" y="253" text-anchor="middle">${hr === 0 ? d.toLocaleDateString([], { weekday: 'short' }) : 'Noon'}</text>`;
+  });
+  const rng = (a, dp) => a.length ? round(Math.min(...a), dp) + '–' + round(Math.max(...a), dp) : '–';
+  const maxPop = Math.max(...H.map((o) => o.pop));
 
-  const maxGust = Math.max(20, ...idx.map((o) => h.wind_gusts_10m[o.i] || 0));
-  const rows = idx.map((o) => {
-    const i = o.i;
-    const time = new Date(h.time[i]);
-    const gust = h.wind_gusts_10m[i];
-    const wind = h.wind_speed_10m[i];
-    const wave = waveByTime[h.time[i]];
-    const pop = h.precipitation_probability[i];
-    const dir = h.wind_direction_10m[i];
-    const barPct = Math.min(100, (gust / maxGust) * 100);
-    const barColor = gust >= TH.gustRed ? 'bg-red-500' : gust >= TH.gustYel ? 'bg-amber-400' : 'bg-emerald-500';
-    const hr = time.toLocaleTimeString([], { weekday: 'short', hour: 'numeric' });
-    const fs = fScore[o.t];
-    const accent = fs == null ? 'border-transparent' : fs >= 64 ? 'border-emerald-400' : fs >= 52 ? 'border-amber-400' : 'border-transparent';
-    return `<div class="flex items-center gap-1.5 py-1.5 pl-1.5 border-l-2 ${accent} border-b border-b-black/5 dark:border-b-white/5 last:border-b-0">
-      <div class="w-16 shrink-0 text-xs text-slate-500">${hr}</div>
-      <div class="w-12 shrink-0 text-xs"><span style="display:inline-block;transform:rotate(${dir + 180}deg)">↑</span> ${compass(dir)}</div>
-      <div class="flex-1 min-w-0">
-        <div class="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div class="h-full ${barColor}" style="width:${barPct}%"></div></div>
-      </div>
-      <div class="w-16 shrink-0 text-right text-xs font-medium">${round(wind)}<span class="text-slate-400">/${round(gust)}</span></div>
-      <div class="w-10 shrink-0 text-right text-xs ${wave >= TH.waveYel ? 'text-amber-500 font-medium' : 'text-slate-500'}">${wave != null ? round(wave, 1) : '—'}</div>
-      <div class="w-9 shrink-0 text-right text-xs ${pop >= 50 ? 'text-blue-500 font-medium' : 'text-slate-400'}">${pop ?? 0}%</div>
+  el.innerHTML = `
+    <div class="tl-head">
+      <div class="tl-when"><span class="label" id="tl-time"></span><button class="pill" id="tl-now" hidden>Back to now</button></div>
+      <p class="tl-line" id="tl-line"></p>
+    </div>
+    <div class="chips" id="tl-chips"></div>
+    <div class="card deep">
+      <svg id="tl-svg" class="tl-svg" viewBox="0 0 ${W} 258" tabindex="0" role="slider" aria-label="48 hour timeline" aria-valuemin="0" aria-valuemax="${n}" aria-valuenow="0">
+        <defs><linearGradient id="tl-wind" x1="0" x2="1" y1="0" y2="0">${stops}</linearGradient></defs>
+        ${nights}
+        <g stroke="#fff" stroke-opacity="0.22"><line x1="0" y1="64" x2="${W}" y2="64"/><line x1="0" y1="118" x2="${W}" y2="118"/><line x1="0" y1="150" x2="${W}" y2="150"/><line x1="0" y1="206" x2="${W}" y2="206"/></g>
+        <line x1="0" y1="236" x2="${W}" y2="236" stroke="#fff" stroke-width="1.5"/>
+        <path d="${band('gust')}" fill="url(#tl-wind)" fill-opacity="0.28"/>
+        <path d="${band('wind')}" fill="url(#tl-wind)"/>
+        ${seas ? `<path d="${seas}" fill="#6fc3e8"/>` : ''}
+        ${rain}
+        ${tide ? `<path d="${tide} L${W} 204 L0 204 Z" fill="#fff" fill-opacity="0.12"/><path d="${tide}" fill="none" stroke="#fff" stroke-width="1.8"/>` : ''}
+        ${bites}
+        <text class="lab" x="4" y="12">WIND ${rng(nums('wind'), 0)} KT</text>
+        <text class="lab" x="4" y="78">SEAS ${waves.length ? rng(waves, 1) + ' FT' : '· NO DATA'}</text>
+        <text class="lab" x="4" y="131">RAIN ${maxPop >= 10 ? 'UP TO ' + maxPop + '%' : '· NONE'}</text>
+        <text class="lab" x="4" y="162">TIDE</text>
+        <text class="lab" x="4" y="223">BITE</text>
+        <text x="0" y="253" font-weight="600">Now</text>
+        ${axis}
+        <g id="tl-cursor"><line x1="0" y1="0" x2="0" y2="240" stroke="#fff" stroke-width="2"/><circle cx="0" cy="38" r="4.5" fill="#fff"/></g>
+      </svg>
+      <div class="tl-hint">Drag across the timeline to look ahead. Shaded bands are night.</div>
     </div>`;
-  }).join('');
 
-  $('hourly-content').innerHTML = `
-    <div class="flex items-center gap-1.5 text-[0.625rem] uppercase tracking-wide text-slate-400 font-semibold pb-1 border-b border-black/10 dark:border-white/10">
-      <div class="w-16 shrink-0">Time</div><div class="w-12 shrink-0">Wind</div>
-      <div class="flex-1 min-w-0">Gust</div><div class="w-16 text-right">kt</div>
-      <div class="w-10 text-right">ft</div><div class="w-9 text-right">rain</div>
-    </div>${rows}
-    <div class="text-[0.625rem] text-slate-400 mt-2 flex items-center gap-3">
-      <span class="flex items-center gap-1"><span class="inline-block w-2 h-3 rounded-sm bg-emerald-400"></span>prime</span>
-      <span class="flex items-center gap-1"><span class="inline-block w-2 h-3 rounded-sm bg-amber-400"></span>good fishing hour</span>
-    </div>`;
+  const svg = $('tl-svg');
+  const pick = (e) => { const r = svg.getBoundingClientRect(); selectHour(Math.round(clamp01((e.clientX - r.left) / r.width) * n)); };
+  let drag = false;
+  svg.addEventListener('pointerdown', (e) => { drag = true; try { svg.setPointerCapture(e.pointerId); } catch (x) {} pick(e); });
+  svg.addEventListener('pointermove', (e) => { if (drag || e.pointerType === 'mouse') pick(e); });
+  ['pointerup', 'pointercancel'].forEach((ev) => svg.addEventListener(ev, () => { drag = false; }));
+  svg.addEventListener('keydown', (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1, PageDown: 6, PageUp: -6 }[e.key];
+    if (e.key === 'Home') selectHour(0); else if (e.key === 'End') selectHour(n); else if (step) selectHour(Math.max(0, Math.min(n, state.tlIndex + step))); else return;
+    e.preventDefault();
+  });
+  $('tl-now').addEventListener('click', () => selectHour(0));
+  selectHour(0, true);
+}
+
+function selectHour(i, quiet) {
+  const tl = state.tl;
+  if (!tl) return;
+  if (i === state.tlIndex && !quiet) return;
+  state.tlIndex = i;
+  const H = tl.hours, o = H[i], n = H.length - 1, when = new Date(o.ms);
+  const stamp = when.toLocaleString([], { weekday: 'short', hour: 'numeric' });
+  $('tl-time').textContent = i === 0 ? 'Now · ' + stamp : stamp + ' · in ' + i + ' h';
+  $('tl-now').hidden = i === 0;
+  $('tl-line').textContent = describe(o);
+  const next = H[Math.min(n, i + 1)], prev = H[Math.max(0, i - 1)];
+  const trend = o.tide == null || next.tide == null ? '' : (next.tide - prev.tide >= 0 ? 'rising' : 'falling');
+  $('tl-chips').innerHTML = [
+    chip('Wind', round(o.wind), 'kt', `${o.dir != null ? compass(o.dir) : ''} · gusts ${round(o.gust)}`, o.gust >= TH.gustRed ? 'bad' : o.gust >= TH.gustYel ? 'warn' : ''),
+    chip('Seas', round(o.wave, 1), 'ft', o.wave == null ? 'no model data' : o.wave < 1 ? 'smooth' : o.wave < 3 ? 'choppy' : 'rough', o.wave >= TH.waveRed ? 'bad' : o.wave >= TH.waveYel ? 'warn' : ''),
+    chip('Tide', o.tide != null ? o.tide.toFixed(1) : null, 'ft', trend),
+    chip('Rain', o.pop, '%', skyWord(o.code, o.cloud, false) || 'chance'),
+  ].join('');
+  $('tl-cursor').setAttribute('transform', `translate(${((i / n) * 350).toFixed(1)} 0)`);
+  const svg = $('tl-svg');
+  svg.setAttribute('aria-valuenow', i);
+  svg.setAttribute('aria-valuetext', `${stamp}: wind ${round(o.wind)} knots, gusts ${round(o.gust)}`);
+  if (state.tab === 'hourly') paintScene(o);
+}
+
+function renderFishing(f) {
+  const el = $('fishing-content');
+  if (!f) { el.innerHTML = '<div class="small">Fishing outlook unavailable</div>'; return; }
+  const m = moonInfo(new Date());
+  const rows = f.windows.map((w) => `<div class="win">
+      <div class="row"><span class="t">${dayLabel(w.start)} ${winTime(w)}</span>${dots(starCount(w.peak))}</div>
+      <div class="s">${esc(winReasons(w, 3))}</div>
+      ${w.tides && w.tides.length ? `<div class="s" style="text-transform:none">${tideStr(w)}</div>` : ''}
+    </div>`).join('') || '<div class="small">No standout windows in the next 48 h — fish moving water around the tide changes.</div>';
+  el.innerHTML = `<div class="row" style="margin-bottom:0.3rem"><span class="label">Best bites</span><span class="small" style="display:inline-flex;align-items:center;gap:0.4rem">${moonSvg(new Date())}${m.name}</span></div>${rows}`;
 }
 
 /* ---------------- NWS marine text forecast ---------------- */
@@ -337,8 +571,8 @@ function parseZone(zoneContent) {
 function renderZoneNav(zones) {
   const nav = $('zone-nav');
   const def = Math.max(0, zones.findIndex((z) => z.id === state.loc.zone));
-  nav.innerHTML = `<select id="zone-select" class="w-full p-2 rounded-xl bg-white dark:bg-slate-800 ring-1 ring-black/10 dark:ring-white/10 focus:outline-none focus:ring-2 focus:ring-blue-500">
-    ${zones.map((z, i) => `<option value="${i}" ${i === def ? 'selected' : ''}>${z.name}</option>`).join('')}</select>`;
+  nav.innerHTML = `<label class="sr-only" for="zone-select">NWS zone</label><select id="zone-select" class="zone-select">
+    ${zones.map((z, i) => `<option value="${i}" ${i === def ? 'selected' : ''}>${esc(z.name)}</option>`).join('')}</select>`;
   $('zone-select').addEventListener('change', (e) => showZone(parseInt(e.target.value, 10)));
   showZone(def);
 }
@@ -346,13 +580,12 @@ function showZone(i) {
   const z = state.forecastZones[i];
   if (!z) return;
   $('zone-forecast').innerHTML = `
-    <h2 class="text-lg font-bold">${z.name}</h2>
-    <p class="text-xs text-slate-400 mb-2">${z.updateTime}</p>
-    ${z.advisory ? `<p class="text-sm font-semibold text-red-500 mb-3">⚠ ${z.advisory}</p>` : ''}
-    ${z.forecast.map((d) => `<div class="mb-3">
-      <h3 class="text-sm font-bold uppercase tracking-wide text-slate-500">${d.day}</h3>
-      <p class="text-sm mt-0.5 leading-relaxed">${d.details}</p></div>`).join('')}`;
+    <h2>${esc(z.name)}</h2>
+    <p class="small">${esc(z.updateTime)}</p>
+    ${z.advisory ? `<p class="adv">${esc(z.advisory)}</p>` : ''}
+    ${z.forecast.map((d) => `<h3>${esc(d.day)}</h3><p>${esc(d.details)}</p>`).join('')}`;
 }
+
 
 /* ---------------- sun math (NOAA approximation) ---------------- */
 function sunTimes(date, lat, lon) {
@@ -595,48 +828,23 @@ function dayLabel(ms) {
 }
 // The high/low tide change(s) that line up with a window's rating.
 function tideStr(w) {
-  return (w.tides || []).map((e) => (e.type === 'H' ? '🔺 High' : '🔻 Low') + ' ' + fmtTime(new Date(e.t))).join(' · ');
+  return (w.tides || []).map((e) => (e.type === 'H' ? 'High' : 'Low') + ' ' + fmtTime(new Date(e.t))).join(' · ');
 }
-
-function renderFishing(f) {
-  const el = $('fishing-content');
-  if (!f) { el.innerHTML = '<div class="text-sm text-slate-400">Fishing outlook unavailable</div>'; return; }
-  const stars = (n) => `<span class="text-amber-500">${'★'.repeat(n)}</span><span class="text-slate-300 dark:text-slate-600">${'★'.repeat(5 - n)}</span>`;
-  // realistic peaks: ~45 poor, ~60 decent, ~72 good, ~82 excellent
-  const starCount = (p) => (p >= 74 ? 5 : p >= 64 ? 4 : p >= 55 ? 3 : p >= 45 ? 2 : 1);
-  const rows = f.windows.map((w) => {
-    const n = starCount(w.peak);
-    let rs = [...w.reasons].filter((r) => r !== 'too windy');
-    if (rs.includes('dawn') || rs.includes('dusk')) rs = rs.filter((r) => r !== 'night'); // dawn/dusk supersede night
-    const reasons = rs.slice(0, 3).join(' · ') || 'favorable mix';
-    return `<div class="py-1.5 border-b border-black/5 dark:border-white/5 last:border-0">
-      <div class="flex items-center gap-2">
-        <span class="text-sm shrink-0">${stars(n)}</span>
-        <span class="text-sm font-semibold">${dayLabel(w.start)} ${fmtTime(new Date(w.start))}–${fmtTime(new Date(w.end + 3600000))}</span>
-      </div>
-      <div class="text-xs text-slate-500 dark:text-slate-400 capitalize mt-0.5">${reasons}</div>
-      ${w.tides && w.tides.length ? `<div class="text-xs text-sky-600 dark:text-sky-400 mt-0.5">${tideStr(w)}</div>` : ''}
-    </div>`;
-  }).join('') || '<div class="text-sm text-slate-400">No standout windows in the next 48h — fish moving water around the tide changes.</div>';
-  el.innerHTML = `
-    <div class="text-[0.6875rem] uppercase tracking-wide text-slate-400 font-semibold mb-2">🎣 Fishing Outlook · ${moonPhaseName()}</div>
-    ${rows}`;
+// Small drawn moon: lit fraction on the correct side for waxing/waning.
+function moonSvg(date) {
+  const f = moonIllum(date), waxing = moonIllum(new Date(date.getTime() + M_DAYMS)) > f;
+  const rx = (9 * Math.abs(1 - 2 * f)).toFixed(2);
+  const lit = `M0 -9 A9 9 0 0 1 0 9 A${rx} 9 0 0 ${f < 0.5 ? 0 : 1} 0 -9 Z`;
+  return `<svg class="moon" viewBox="-10 -10 20 20" width="18" height="18" aria-hidden="true" style="stroke:none">
+    <circle r="9" fill="#0a1a28" stroke="#fff" stroke-opacity="0.6" stroke-width="1"/>
+    <path d="${lit}" fill="#fff"${waxing ? '' : ' transform="scale(-1 1)"'}/></svg>`;
 }
 
 /* ---------------- orchestration ---------------- */
-function spinRefresh(on) {
-  const el = $('refresh-icon');
-  el.style.transition = on ? 'transform 1s linear infinite' : '';
-  el.style.animation = on ? 'spin 1s linear infinite' : '';
-}
-
 async function loadAll() {
   const loc = state.loc;
-  $('refresh-btn').classList.add('opacity-50', 'pointer-events-none');
-  $('refresh-icon').style.animation = 'spin 1s linear infinite';
-
-  // Render sun immediately (no network)
-  renderSun(loc);
+  $('refresh-btn').classList.add('busy');
+  if (!state.data) renderHero(null);
 
   const [om, marine, tides, alerts, currentCp, obs] = await Promise.all([
     fetchOpenMeteo(loc).catch((e) => { console.error('open-meteo', e); return null; }),
@@ -646,35 +854,40 @@ async function loadAll() {
     loc.current ? fetchCurrent(loc.current) : Promise.resolve([]),
     fetchObs(loc.obs).catch(() => null),
   ]);
+  if (loc !== state.loc) return; // location changed mid-flight; a newer load owns the screen
 
   // Build the unified "now" snapshot
   const cur = om && om.current ? om.current : {};
   const mc = marine && marine.current ? marine.current : {};
   // Prefer observed water temp from the CO-OPS station; fall back to model SST.
   const waterObs = obs && obs.waterF != null;
+  const now = Date.now(), hi = hourIndex(om, now), sun = sunFor(now, loc);
   const d = {
     wind: cur.wind_speed_10m, gust: cur.wind_gusts_10m, windDir: cur.wind_direction_10m,
-    airF: cur.temperature_2m, visNm: mToNm(cur.visibility),
+    airF: cur.temperature_2m, visNm: mToNm(cur.visibility), code: cur.weather_code,
+    cloud: hi >= 0 && om.hourly.cloud_cover ? om.hourly.cloud_cover[hi] : null,
+    night: now < sun.sunrise || now > sun.sunset,
     wave: mc.wave_height, wavePeriod: mc.wave_period,
     waterF: waterObs ? obs.waterF : cToF(mc.sea_surface_temperature),
     waterSrc: waterObs ? (loc.obsName || 'observed') : (mc.sea_surface_temperature != null ? 'model' : null),
     obsWind: obs ? obs.obsWind : null, obsGust: obs ? obs.obsGust : null, obsWindDir: obs ? obs.obsWindDir : null,
   };
+  state.nowScene = { wind: d.wind, gust: d.gust, wave: d.wave, cloud: d.cloud, code: d.code, ms: now };
 
   renderAlerts(alerts);
+  renderHero(d);
   renderNow(d);
-  renderTides(tides, loc);
-  renderCurrents(currentCp, loc);
+  renderTides(tides, currentCp, loc);
   const fishing = computeFishing(om, tides, currentCp, loc);
+  renderBite(fishing);
   renderFishing(fishing);
-  if (om) renderHourly(om, marine, fishing);
+  renderHourly(buildTimeline(om, marine, tides, fishing));
+  if (state.tab !== 'hourly') paintScene(state.nowScene);
 
   state.data = { d, at: Date.now() };
   try { localStorage.setItem('mw-cache-' + loc.id, JSON.stringify({ at: Date.now(), d })); } catch (e) {}
   updateTimestamp();
-
-  $('refresh-btn').classList.remove('opacity-50', 'pointer-events-none');
-  $('refresh-icon').style.animation = '';
+  $('refresh-btn').classList.remove('busy');
 }
 
 async function loadMarineText() {
@@ -683,13 +896,13 @@ async function loadMarineText() {
     const text = await fetchCwfText();
     state.forecastZones = parseForecast(text);
     if (!state.forecastZones.length) throw new Error('No zones parsed');
-    $('marine-loading').classList.add('hidden');
-    $('forecast-container').classList.remove('hidden');
+    $('marine-loading').hidden = true;
+    $('forecast-container').hidden = false;
     renderZoneNav(state.forecastZones);
   } catch (e) {
     console.error('CWF', e);
-    $('marine-loading').classList.add('hidden');
-    $('marine-error').classList.remove('hidden');
+    $('marine-loading').hidden = true;
+    $('marine-error').hidden = false;
     $('marine-error').textContent = 'Could not load NWS forecast text. ' + e.message;
   }
 }
@@ -697,7 +910,7 @@ async function loadMarineText() {
 function updateTimestamp() {
   if (!state.data) return;
   const mins = Math.round((Date.now() - state.data.at) / 60000);
-  $('updated-at').textContent = '· updated ' + (mins < 1 ? 'just now' : mins + 'm ago');
+  $('updated-at').textContent = 'updated ' + (mins < 1 ? 'just now' : mins + 'm ago');
 }
 
 /* ---------------- Fish tab: multi-day outlook ---------------- */
@@ -707,7 +920,7 @@ async function loadFishTab() {
   const loc = state.loc;
   if (state.fishLoadedFor === loc.id) return;
   const el = $('fish-content');
-  el.innerHTML = '<div class="text-center py-8 text-slate-500 text-sm skeleton">Loading multi-day outlook…</div>';
+  el.innerHTML = '<div class="small skeleton" style="padding:2rem 0;text-align:center">Loading multi-day outlook…</div>';
   const omUrl = 'https://api.open-meteo.com/v1/forecast?latitude=' + loc.lat + '&longitude=' + loc.lon +
     '&hourly=wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation_probability,weather_code,cloud_cover,surface_pressure' +
     '&wind_speed_unit=kn&timezone=America%2FNew_York&forecast_days=' + FISH_DAYS;
@@ -721,45 +934,50 @@ async function loadFishTab() {
     state.fishLoadedFor = loc.id;
   } catch (e) {
     console.error('fish tab', e);
-    el.innerHTML = '<div class="text-center py-8 text-red-500 text-sm">Could not load the multi-day outlook.</div>';
+    el.innerHTML = '<div class="small" style="padding:2rem 0;text-align:center">Could not load the multi-day outlook.</div>';
   }
 }
 
 function renderFishTab(daily) {
   const el = $('fish-content');
-  if (!daily || !daily.days.length) { el.innerHTML = '<div class="text-sm text-slate-400">Outlook unavailable.</div>'; return; }
-  const starCount = (p) => (p >= 74 ? 5 : p >= 64 ? 4 : p >= 55 ? 3 : p >= 45 ? 2 : 1);
-  const stars = (n) => `<span class="text-amber-500">${'★'.repeat(n)}</span><span class="text-slate-300 dark:text-slate-600">${'★'.repeat(5 - n)}</span>`;
-  const fmtWin = (w) => {
-    let rs = [...w.reasons].filter((r) => r !== 'too windy');
-    if (rs.includes('dawn') || rs.includes('dusk')) rs = rs.filter((r) => r !== 'night');
-    const tide = w.tides && w.tides.length ? `<span class="text-sky-600 dark:text-sky-400"> · ${tideStr(w)}</span>` : '';
-    return `${fmtTime(new Date(w.start))}–${fmtTime(new Date(w.end + 3600000))} <span class="text-slate-400">· ${rs.slice(0, 2).join(' · ') || 'good mix'}</span>${tide}`;
-  };
+  if (!daily || !daily.days.length) { el.innerHTML = '<div class="small">Outlook unavailable.</div>'; return; }
+  const fmtWin = (w) => `${winTime(w)} · ${esc(winReasons(w, 2))}${w.tides && w.tides.length ? ' · <span style="text-transform:none">' + tideStr(w) + '</span>' : ''}`;
   const rows = daily.days.map((d, idx) => {
-    const n = starCount(d.peak);
     const m = moonInfo(new Date(d.ms + 12 * 3600000));
     const best = d.windows[0];
     const detail = best
-      ? `<div class="text-xs mt-0.5 capitalize">${fmtWin(best)}</div>${d.windows[1] ? `<div class="text-xs text-slate-400 mt-0.5 capitalize">${fmtWin(d.windows[1])}</div>` : ''}`
-      : `<div class="text-xs text-slate-400 mt-0.5">Slow — work the tide changes</div>`;
-    const dim = idx >= 7 ? ' opacity-70' : ''; // weather confidence fades past a week
-    return `<div class="py-2.5 border-b border-black/5 dark:border-white/5 last:border-0${dim}">
-      <div class="flex items-center gap-2">
-        <div class="text-sm font-semibold w-28 shrink-0">${dayLabel(d.ms)} <span class="text-slate-400 font-normal">${new Date(d.ms).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span></div>
-        <div class="text-sm">${stars(n)}</div>
-        <div class="ml-auto text-base shrink-0" title="${m.name}">${m.glyph}</div>
+      ? `<div class="s">${fmtWin(best)}</div>${d.windows[1] ? `<div class="s" style="opacity:0.85">${fmtWin(d.windows[1])}</div>` : ''}`
+      : '<div class="s" style="text-transform:none">Slow — work the tide changes</div>';
+    return `<div class="day${idx >= 7 ? ' far' : ''}">
+      <div class="row">
+        <div class="d">${dayLabel(d.ms)} <span>${new Date(d.ms).toLocaleDateString([], { month: 'short', day: 'numeric' })}</span></div>
+        ${dots(starCount(d.peak))}
+        <span title="${m.name}" style="margin-left:auto;display:flex">${moonSvg(new Date(d.ms + 12 * 3600000))}</span>
       </div>
       ${detail}
     </div>`;
   }).join('');
   el.innerHTML = `
-    <div class="text-[0.6875rem] uppercase tracking-wide text-slate-400 font-semibold mb-2">🎣 ${FISH_DAYS}-Day Fishing Outlook · ${state.loc.name}</div>
+    <div class="label" style="margin-bottom:0.2rem">${FISH_DAYS}-day fishing outlook · ${esc(state.loc.name)}</div>
     ${rows}
-    <div class="text-[0.6875rem] text-slate-400 mt-3 leading-relaxed">Tides &amp; moon are reliable the whole way out; wind &amp; barometer accuracy fades after ~7 days (later days dimmed). Best window shown per day.</div>`;
+    <p class="note">Tides &amp; moon are reliable the whole way out; wind &amp; barometer accuracy fades after ~7 days (later days dimmed). Best window shown per day.</p>`;
 }
 
 /* ---------------- UI wiring ---------------- */
+function changeLocation(loc) {
+  state.loc = loc;
+  $('location-select').value = loc.id;
+  localStorage.setItem('mw-loc', loc.id);
+  state.forecastZones = [];
+  state.fishLoadedFor = null;
+  $('marine-loading').hidden = false;
+  $('forecast-container').hidden = true;
+  $('marine-error').hidden = true;
+  loadAll();
+  if (state.tab === 'marine') loadMarineText();
+  if (state.tab === 'fish') loadFishTab();
+}
+
 function buildLocationSelect() {
   $('location-select').innerHTML = LOCATIONS.map((l) => `<option value="${l.id}">${l.name}</option>`).join('');
   const saved = localStorage.getItem('mw-loc');
@@ -767,39 +985,40 @@ function buildLocationSelect() {
     const f = LOCATIONS.find((l) => l.id === saved);
     if (f) { state.loc = f; $('location-select').value = f.id; }
   }
-  $('location-select').addEventListener('change', (e) => {
-    state.loc = LOCATIONS.find((l) => l.id === e.target.value) || LOCATIONS[0];
-    localStorage.setItem('mw-loc', state.loc.id);
-    state.forecastZones = [];
-    state.fishLoadedFor = null;
-    $('marine-loading').classList.remove('hidden');
-    $('forecast-container').classList.add('hidden');
-    $('marine-error').classList.add('hidden');
-    loadAll();
-    if (!$('tab-marine').classList.contains('hidden')) loadMarineText();
-    if (!$('tab-fish').classList.contains('hidden')) loadFishTab();
-  });
+  $('location-select').addEventListener('change', (e) => changeLocation(LOCATIONS.find((l) => l.id === e.target.value) || LOCATIONS[0]));
 }
 
+const TABS = ['now', 'hourly', 'marine', 'maps', 'fish'];
+function showTab(name) {
+  state.tab = name;
+  TABS.forEach((p) => { $('tab-' + p).hidden = p !== name; });
+  document.querySelectorAll('.tab-btn').forEach((b) => {
+    if (b.dataset.tab === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  // dim the scene behind long-form reading; keep it vivid behind Now and the timeline
+  document.body.classList.toggle('reading', name === 'marine' || name === 'maps' || name === 'fish');
+  if (name === 'hourly' && state.tl) paintScene(state.tl.hours[state.tlIndex || 0]);
+  else if (state.nowScene) paintScene(state.nowScene);
+  if (name === 'fish') loadFishTab();
+  if (name === 'marine') loadMarineText();
+  if (name === 'maps') showMap(state.map || 'radar');
+  window.scrollTo(0, 0);
+}
 function setupTabs() {
-  const buttons = document.querySelectorAll('.tab-btn');
-  const panels = ['hourly', 'marine', 'windy', 'radar', 'fish'];
-  const ACTIVE = ['bg-blue-600', 'text-white'];
-  const IDLE = ['text-slate-500', 'hover:bg-black/5', 'dark:hover:bg-white/10'];
-  function show(name) {
-    panels.forEach((p) => $('tab-' + p).classList.toggle('hidden', p !== name));
-    buttons.forEach((b) => {
-      const on = b.dataset.tab === name;
-      b.classList.toggle('bg-blue-600', on); b.classList.toggle('text-white', on);
-      b.classList.toggle('text-slate-500', !on);
-    });
-    if (name === 'fish') loadFishTab();
-    if (name === 'marine') loadMarineText();
-    if (name === 'windy') mountWindy();
-    if (name === 'windy' || name === 'radar') window.dispatchEvent(new Event('resize'));
-  }
-  buttons.forEach((b) => { b.classList.add(...IDLE); b.addEventListener('click', () => show(b.dataset.tab)); });
-  show('hourly');
+  document.querySelectorAll('.tab-btn').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
+  document.querySelectorAll('.map-btn').forEach((b) => b.addEventListener('click', () => showMap(b.dataset.map)));
+  showTab('now');
+}
+
+function showMap(which) {
+  state.map = which;
+  document.querySelectorAll('.map-btn').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.map === which)));
+  $('map-radar').hidden = which !== 'radar';
+  $('map-windy').hidden = which !== 'windy';
+  const radar = $('radar-frame');
+  if (which === 'radar' && !radar.getAttribute('src')) radar.src = radar.dataset.src; // load on first view
+  if (which === 'windy') mountWindy();
+  window.dispatchEvent(new Event('resize'));
 }
 
 let windyMounted = false;
@@ -811,7 +1030,7 @@ function mountWindy() {
   const div = document.createElement('div');
   div.setAttribute('data-windywidget', 'forecast');
   div.setAttribute('data-spotid', '7813759');
-  div.setAttribute('data-thememode', document.documentElement.classList.contains('dark') ? 'black' : 'white');
+  div.setAttribute('data-thememode', 'white');
   div.setAttribute('data-windunit', 'knots');
   div.setAttribute('data-tempunit', 'F');
   div.setAttribute('data-appid', 'b4ecac6222ef833416708274c19725f2');
@@ -820,13 +1039,6 @@ function mountWindy() {
   s.async = true; s.dataset.cfasync = 'false';
   s.src = 'https://windy.app/widgets-code/forecast/windy_forecast_async.js?v168';
   mount.appendChild(s);
-}
-
-function setupTheme() {
-  $('theme-btn').addEventListener('click', () => {
-    const dark = document.documentElement.classList.toggle('dark');
-    localStorage.setItem('mw-theme', dark ? 'dark' : 'light');
-  });
 }
 
 const FONT_SIZES = [16, 18, 20]; // default, large, extra-large (px on <html>)
@@ -851,24 +1063,15 @@ function setupGeo() {
         const dist = (l.lat - latitude) ** 2 + (l.lon - longitude) ** 2;
         if (dist < bd) { bd = dist; best = l; }
       }
-      state.loc = best; $('location-select').value = best.id;
-      localStorage.setItem('mw-loc', best.id);
-      state.forecastZones = [];
-      loadAll();
+      changeLocation(best);
     }, () => {}, { timeout: 8000 });
   });
 }
-
-/* keyframe for the spinner (Tailwind has animate-spin but we toggle inline) */
-const styleEl = document.createElement('style');
-styleEl.textContent = '@keyframes spin{to{transform:rotate(360deg)}}';
-document.head.appendChild(styleEl);
 
 /* ---------------- boot ---------------- */
 function boot() {
   buildLocationSelect();
   setupTabs();
-  setupTheme();
   setupTextSize();
   setupGeo();
   $('refresh-btn').addEventListener('click', loadAll);

@@ -5,135 +5,136 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Marine Weather — Long Island Sound</title>
 
-  <meta name="theme-color" content="#0a4a6e">
+  <meta name="theme-color" content="#07304f">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="Marine">
   <link rel="manifest" href="manifest.json">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
 
-  <!-- Apply theme + text size before paint to avoid flash -->
+  <!-- Apply text size before paint to avoid a flash -->
   <script>
     (function () {
-      const t = localStorage.getItem('mw-theme');
-      if (t === 'dark' || (!t && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
-        document.documentElement.classList.add('dark');
-      }
       const fs = localStorage.getItem('mw-fontsize');
       if (fs) document.documentElement.style.fontSize = fs + 'px';
     })();
   </script>
 
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>tailwind.config = { darkMode: 'class' };</script>
-  <style>
-    body { -webkit-tap-highlight-color: transparent; overflow-x: hidden; }
-    /* iOS safe-area padding */
-    .safe-top { padding-top: env(safe-area-inset-top); }
-    .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
-    @keyframes pulseSoft { 0%,100%{opacity:1} 50%{opacity:.45} }
-    .skeleton { animation: pulseSoft 1.2s ease-in-out infinite; }
-  </style>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Outfit:wght@200;300;400;500;600&display=swap">
+  <link rel="stylesheet" href="styles.css">
 </head>
 
-<body class="bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased">
-  <div class="max-w-2xl mx-auto px-4 pb-16 safe-bottom">
+<body>
+  <!-- The living scene: sky, sun/moon, rain and sea are all drawn from the conditions -->
+  <div id="scene" aria-hidden="true">
+    <div id="sky"></div>
+    <div id="stars"></div>
+    <div id="orb"></div>
+    <div id="rain"></div>
+    <svg id="sea" viewBox="0 0 2000 600" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="sea-deep" x1="0" y1="0" x2="0" y2="1">
+          <stop id="deep-a" offset="0" stop-color="#0c4e6b"/>
+          <stop id="deep-b" offset="1" stop-color="#052a40"/>
+        </linearGradient>
+      </defs>
+      <g class="swell s1"><path id="wave1" fill="#2b86a0"/></g>
+      <g class="swell s2"><path id="wave2" fill="#156a88"/><path id="foam" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-dasharray="46 150"/></g>
+      <g class="swell s3"><path id="wave3" fill="url(#sea-deep)"/></g>
+    </svg>
+    <div id="dim"></div>
+  </div>
 
-    <!-- Header -->
-    <header class="pb-3 flex items-center gap-3" style="padding-top: calc(env(safe-area-inset-top) + 1rem)">
-      <div class="flex-1 min-w-0">
-        <h1 class="text-xl font-bold tracking-tight">Marine Weather</h1>
-        <div class="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-          <select id="location-select"
-                  class="bg-transparent font-medium text-slate-700 dark:text-slate-300 -ml-0.5 focus:outline-none">
-          </select>
-          <span id="updated-at" class="whitespace-nowrap"></span>
-        </div>
+  <div class="app">
+    <header class="top">
+      <div class="where">
+        <label class="loc">
+          <span class="sr-only">Location</span>
+          <select id="location-select"></select>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </label>
+        <span id="updated-at" class="updated"></span>
       </div>
-      <button id="geo-btn" title="Use my location"
-              class="h-9 w-9 grid place-items-center rounded-full bg-white dark:bg-slate-800 ring-1 ring-black/5 dark:ring-white/10 active:scale-95 transition">
-        <svg viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
+      <button id="geo-btn" class="round" aria-label="Use my location" title="Use my location">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg>
       </button>
-      <button id="refresh-btn" title="Refresh"
-              class="h-9 w-9 grid place-items-center rounded-full bg-white dark:bg-slate-800 ring-1 ring-black/5 dark:ring-white/10 active:scale-95 transition">
-        <svg id="refresh-icon" viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5"/></svg>
+      <button id="refresh-btn" class="round" aria-label="Refresh" title="Refresh">
+        <svg id="refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 4v5h-5"/></svg>
       </button>
-      <button id="textsize-btn" title="Text size"
-              class="h-9 w-9 grid place-items-center rounded-full bg-white dark:bg-slate-800 ring-1 ring-black/5 dark:ring-white/10 active:scale-95 transition leading-none">
-        <span class="flex items-baseline gap-px"><span class="text-[0.625rem] font-bold">A</span><span class="text-sm font-bold">A</span></span>
-      </button>
-      <button id="theme-btn" title="Toggle theme"
-              class="h-9 w-9 grid place-items-center rounded-full bg-white dark:bg-slate-800 ring-1 ring-black/5 dark:ring-white/10 active:scale-95 transition">
-        <svg class="h-5 w-5 hidden dark:block" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/></svg>
-        <svg class="h-5 w-5 block dark:hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4 12H2M22 12h-2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>
+      <button id="textsize-btn" class="round" aria-label="Text size" title="Text size">
+        <span class="aa" aria-hidden="true"><span>A</span><span>A</span></span>
       </button>
     </header>
 
-    <!-- Active alerts -->
-    <div id="alerts" class="space-y-2 mb-3"></div>
+    <div id="alerts"></div>
 
-    <!-- Now: key stats -->
-    <section id="now-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-2 mb-3"></section>
-
-    <!-- Tides / Currents / Sun -->
-    <section class="grid sm:grid-cols-2 gap-2 mb-3">
-      <div id="tides-card" class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-4"></div>
-      <div id="sun-card" class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-4"></div>
-    </section>
-    <section id="currents-card" class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-4 mb-4"></section>
-
-    <!-- Tabs -->
-    <div class="sticky top-0 z-10 -mx-4 px-4 py-2 bg-slate-100/90 dark:bg-slate-950/90 backdrop-blur border-b border-black/5 dark:border-white/10">
-      <nav class="flex gap-1 text-sm font-medium overflow-x-auto" role="tablist" style="scrollbar-width:none">
-        <button class="tab-btn px-3 py-1.5 rounded-full whitespace-nowrap shrink-0" data-tab="hourly">Next 48h</button>
-        <button class="tab-btn px-3 py-1.5 rounded-full whitespace-nowrap shrink-0" data-tab="marine">Forecast</button>
-        <button class="tab-btn px-3 py-1.5 rounded-full whitespace-nowrap shrink-0" data-tab="windy">Windy</button>
-        <button class="tab-btn px-3 py-1.5 rounded-full whitespace-nowrap shrink-0" data-tab="radar">Radar</button>
-        <button class="tab-btn px-3 py-1.5 rounded-full whitespace-nowrap shrink-0" data-tab="fish">🎣 Fish</button>
-      </nav>
-    </div>
-
-    <div class="pt-3">
-      <!-- Hourly -->
-      <section id="tab-hourly" role="tabpanel">
-        <div id="hourly-content" class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-4 overflow-x-auto"></div>
-        <div id="fishing-content" class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-4 mt-3"></div>
+    <main>
+      <!-- Now -->
+      <section id="tab-now" role="tabpanel">
+        <div id="hero" class="hero"></div>
+        <div id="now-grid" class="chips"></div>
+        <div id="bite-card"></div>
+        <div id="tides-card" class="card deep"></div>
       </section>
 
-      <!-- Multi-day fishing outlook -->
-      <section id="tab-fish" role="tabpanel" class="hidden">
-        <div id="fish-content" class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-4"></div>
+      <!-- 48 h timeline -->
+      <section id="tab-hourly" role="tabpanel" hidden>
+        <div id="hourly-content"></div>
+        <div id="fishing-content" class="card"></div>
       </section>
 
-      <!-- Marine text forecast -->
-      <section id="tab-marine" role="tabpanel" class="hidden">
-        <div id="marine-loading" class="text-center py-8 text-slate-500">Loading forecast…</div>
-        <div id="marine-error" class="hidden text-red-500 text-center py-8"></div>
-        <div id="forecast-container" class="hidden">
-          <label for="zone-select" class="block text-xs font-medium text-slate-500 mb-1">NWS Zone</label>
-          <div id="zone-nav" class="mb-3"></div>
-          <div id="zone-forecast" class="rounded-2xl bg-white dark:bg-slate-800 shadow-sm ring-1 ring-black/5 dark:ring-white/10 p-4"></div>
+      <!-- NWS marine text forecast -->
+      <section id="tab-marine" role="tabpanel" hidden>
+        <div id="marine-loading" class="card muted center">Loading forecast…</div>
+        <div id="marine-error" class="card center" hidden></div>
+        <div id="forecast-container" hidden>
+          <div id="zone-nav"></div>
+          <div id="zone-forecast" class="card deep"></div>
         </div>
       </section>
 
-      <!-- Windy -->
-      <section id="tab-windy" role="tabpanel" class="hidden">
-        <div id="windy-mount" class="rounded-2xl overflow-hidden shadow-sm"></div>
+      <!-- Maps: Windy + radar -->
+      <section id="tab-maps" role="tabpanel" hidden>
+        <div class="seg" role="tablist" aria-label="Map">
+          <button class="map-btn" data-map="radar" aria-pressed="true">Radar</button>
+          <button class="map-btn" data-map="windy" aria-pressed="false">Windy</button>
+        </div>
+        <div id="map-radar" class="mapbox">
+          <iframe id="radar-frame" title="Rain radar" loading="lazy" allowfullscreen
+            data-src="https://www.rainviewer.com/map.html?loc=40.9600,-73.5500,8&oCS=1&c=3&o=83&lm=1&layer=radar&sm=1&sn=1"></iframe>
+        </div>
+        <div id="map-windy" class="mapbox" hidden><div id="windy-mount"></div></div>
       </section>
 
-      <!-- Radar -->
-      <section id="tab-radar" role="tabpanel" class="hidden">
-        <iframe id="radar-frame"
-          src="https://www.rainviewer.com/map.html?loc=40.9600,-73.5500,8&oCS=1&c=3&o=83&lm=1&layer=radar&sm=1&sn=1"
-          class="w-full rounded-2xl shadow-sm" style="border:0;height:72vh" allowfullscreen></iframe>
+      <!-- Multi-day fishing outlook -->
+      <section id="tab-fish" role="tabpanel" hidden>
+        <div id="fish-content" class="card deep"></div>
       </section>
-    </div>
+    </main>
 
-    <footer class="text-center text-[0.6875rem] text-slate-400 mt-8">
-      Data: NOAA / NWS · Open-Meteo · NOAA Tides &amp; Currents. Not for navigation.
-    </footer>
+    <footer>Data: NOAA / NWS · Open-Meteo · NOAA Tides &amp; Currents. Not for navigation.</footer>
   </div>
+
+  <nav class="tabs" aria-label="Sections">
+    <button class="tab-btn" data-tab="now">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9c3-3 5-3 8 0s5 3 8 0 3-2 4-2M2 16c3-3 5-3 8 0s5 3 8 0 3-2 4-2"/></svg>Now
+    </button>
+    <button class="tab-btn" data-tab="hourly">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>48 h
+    </button>
+    <button class="tab-btn" data-tab="marine">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 12h14M5 18h9"/></svg>Forecast
+    </button>
+    <button class="tab-btn" data-tab="maps">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14"/></svg>Maps
+    </button>
+    <button class="tab-btn" data-tab="fish">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12c3-5 9-6 14-1l4-3v8l-4-3c-5 5-11 4-14-1z"/></svg>Fish
+    </button>
+  </nav>
 
   <script src="app.js"></script>
 </body>
