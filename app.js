@@ -49,11 +49,12 @@ async function getJSON(url, opts = {}) {
 }
 
 /* ---------------- data fetching ---------------- */
+const tzParam = (loc) => (loc.here ? 'auto' : 'America%2FNew_York');
 async function fetchOpenMeteo(loc) {
   const base = 'https://api.open-meteo.com/v1/forecast?latitude=' + loc.lat + '&longitude=' + loc.lon +
     '&current=wind_speed_10m,wind_gusts_10m,wind_direction_10m,temperature_2m,visibility,weather_code' +
     '&hourly=wind_speed_10m,wind_gusts_10m,wind_direction_10m,visibility,precipitation_probability,weather_code,temperature_2m,cloud_cover,surface_pressure' +
-    '&wind_speed_unit=kn&temperature_unit=fahrenheit&timezone=America%2FNew_York&forecast_days=3';
+    '&wind_speed_unit=kn&temperature_unit=fahrenheit&timezone=' + tzParam(loc) + '&forecast_days=3';
   return getJSON(base);
 }
 
@@ -61,11 +62,12 @@ async function fetchMarine(loc) {
   const url = 'https://marine-api.open-meteo.com/v1/marine?latitude=' + loc.lat + '&longitude=' + loc.lon +
     '&current=wave_height,wave_period,wave_direction,sea_surface_temperature' +
     '&hourly=wave_height,wave_period' +
-    '&length_unit=imperial&timezone=America%2FNew_York&forecast_days=3';
+    '&length_unit=imperial&timezone=' + tzParam(loc) + '&forecast_days=3';
   return getJSON(url).catch(() => null); // marine model can be sparse; degrade gracefully
 }
 
 async function fetchTides(loc, days = 8) {
+  if (!loc.tide) return [];
   const begin = ymd(new Date()), end = ymd(new Date(Date.now() + days * 86400000));
   const url = 'https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?product=predictions&datum=MLLW' +
     '&station=' + loc.tide + '&time_zone=lst_ldt&units=english&interval=hilo&format=json' +
@@ -104,18 +106,68 @@ async function fetchObs(station) {
   };
 }
 
-async function fetchAlerts(zone) {
-  return getJSON('https://api.weather.gov/alerts/active?zone=' + zone, { headers: { 'User-Agent': NWS_UA } })
+const NWS = { headers: { 'User-Agent': NWS_UA } };
+async function fetchAlerts(query) {
+  return getJSON('https://api.weather.gov/alerts/active?' + query, NWS)
     .then((d) => (d.features || []).map((f) => f.properties))
     .catch(() => []);
 }
+// The Open-Meteo marine model snaps to the nearest sea grid cell and reports its
+// coordinates; using that point (rather than where you stand on shore) lets NWS
+// lookups land in the marine zone.
+function seaPoint(marine, loc) {
+  const ok = marine && marine.latitude != null && Math.abs(marine.latitude - loc.lat) < 0.5 && Math.abs(marine.longitude - loc.lon) < 0.5;
+  return (ok ? marine.latitude.toFixed(3) + ',' + marine.longitude.toFixed(3) : loc.lat + ',' + loc.lon);
+}
+// NWS coastal/marine zone containing a point -> { zone, office } or null
+async function fetchMarineZone(point) {
+  const d = await getJSON('https://api.weather.gov/zones?type=coastal&point=' + point, NWS).catch(() => null);
+  const p = d && d.features && d.features[0] && d.features[0].properties;
+  return p ? { zone: p.id, office: (p.cwa && p.cwa[0]) || null } : null;
+}
 
-async function fetchCwfText() {
-  const list = await getJSON('https://api.weather.gov/products?type=CWF&location=OKX', { headers: { 'User-Agent': NWS_UA } });
+async function fetchCwfText(office) {
+  const list = await getJSON('https://api.weather.gov/products?type=CWF&location=' + office, NWS);
   const latest = (list['@graph'] || [])[0];
   if (!latest) throw new Error('No CWF product available');
-  const prod = await getJSON(latest['@id'], { headers: { 'User-Agent': NWS_UA } });
+  const prod = await getJSON(latest['@id'], NWS);
   return prod.productText || '';
+}
+
+/* ---------------- "My location": nearest NOAA stations ---------------- */
+const MDAPI = 'https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations.json?type=';
+function kmBetween(lat1, lon1, lat2, lon2) {
+  const r = Math.PI / 180, a = Math.sin((lat2 - lat1) * r / 2) ** 2 + Math.cos(lat1 * r) * Math.cos(lat2 * r) * Math.sin((lon2 - lon1) * r / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(a));
+}
+async function nearestStation(type, lat, lon, maxKm, keep) {
+  const d = await getJSON(MDAPI + type).catch(() => null);
+  let best = null, bd = maxKm;
+  for (const st of (d && d.stations) || []) {
+    if (st.lat == null || st.lng == null || (keep && !keep(st))) continue;
+    const km = kmBetween(lat, lon, st.lat, st.lng);
+    if (km < bd) { bd = km; best = st; }
+  }
+  if (!best) return null;
+  let name = String(best.name || '').split(',')[0].trim();
+  if (name === name.toUpperCase()) name = name.toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase()); // "NEWPORT" -> "Newport"
+  return { id: String(best.id), name };
+}
+// Build a location like the presets from a lat/lon: nearest tide-prediction,
+// tidal-current and water-temperature stations (each only if reasonably close).
+async function resolveHere(lat, lon) {
+  const [tide, cur, obs] = await Promise.all([
+    nearestStation('tidepredictions', lat, lon, 80),
+    nearestStation('currentpredictions', lat, lon, 30, (st) => st.type !== 'W'), // W = weak/variable, no predictions
+    nearestStation('watertemp', lat, lon, 80),
+  ]);
+  return {
+    id: 'here', here: true, lat: +lat.toFixed(3), lon: +lon.toFixed(3), zone: null,
+    name: tide ? 'Near ' + tide.name : 'My location',
+    tide: tide && tide.id, tideName: tide ? tide.name : '',
+    current: cur && cur.id, currentName: cur ? cur.name : '',
+    obs: obs && obs.id, obsName: obs ? obs.name : '',
+  };
 }
 
 function ymd(d) {
@@ -237,7 +289,7 @@ function paintScene(s) {
   const orb = $('orb'), clearish = 1 - clamp01(gloom * 2.2);
   if (day || glow > 0.5) {
     const f = clamp01((ms - sun.sunrise) / (sun.sunset - sun.sunrise));
-    orb.style.top = (35 - Math.sin(Math.PI * f) * 20) + 'vh';
+    orb.style.top = (38 - Math.sin(Math.PI * f) * 23) + 'vh'; // half-sunk at sunrise/sunset
     orb.style.background = glow > 0.2 ? '#ffd9a0' : '#fff3cf';
     orb.style.boxShadow = '0 0 5rem 2.5rem rgba(255,225,166,0.35)';
     orb.style.opacity = (0.95 * clearish).toFixed(2);
@@ -349,7 +401,7 @@ function renderTides(preds, cp, loc) {
     : now <= sun.sunrise ? 'before sunrise' : 'after sunset';
   const sunRow = `<div class="row rule small"><span>Sunrise ${fmtTime(new Date(sun.sunrise))} · Sunset ${fmtTime(new Date(sun.sunset))}</span><span>${left}</span></div>`;
   if (!next.length) {
-    card.innerHTML = `<div class="label">Tide · ${esc(loc.tideName)}</div><p class="small">Tide data unavailable</p>${sunRow}`;
+    card.innerHTML = `<div class="label">Tide${loc.tideName ? ' · ' + esc(loc.tideName) : ''}</div><p class="small">${loc.tide ? 'Tide data unavailable' : 'No NOAA tide station near this spot'}</p>${sunRow}`;
     return;
   }
   // curve: 3 h back to 21 h ahead
@@ -372,7 +424,7 @@ function renderTides(preds, cp, loc) {
 
   // tidal current: next two predicted events (in western LIS flood sets W, ebb sets E)
   const cur = (cp || []).map((c) => ({ when: parseNoaa(c.Time), type: c.Type, vel: c.Velocity_Major })).filter((c) => c.when > now).slice(0, 2)
-    .map((c) => (c.type === 'slack' ? 'Slack' : `${c.type === 'flood' ? 'Flood' : 'Ebb'} ${Math.abs(c.vel).toFixed(1)} kt, sets ${c.type === 'flood' ? 'W' : 'E'}`) + ' ' + fmtTime(c.when));
+    .map((c) => (c.type === 'slack' ? 'Slack' : `${c.type === 'flood' ? 'Flood' : 'Ebb'} ${Math.abs(c.vel).toFixed(1)} kt${loc.here ? '' : ', sets ' + (c.type === 'flood' ? 'W' : 'E')}`) + ' ' + fmtTime(c.when));
   const curRow = cur.length ? `<div class="row rule small"><span>Current · ${esc(cur[0])}</span><span>${esc(cur[1] || '')}</span></div>` : '';
 
   const evRow = (e) => `<div class="row"><span>${e.type === 'H' ? 'High' : 'Low'}</span><span class="strong">${fmtTime(new Date(e.t))}</span><span>${e.v.toFixed(1)} ft</span></div>`;
@@ -550,13 +602,15 @@ function parseForecast(content) {
 }
 function parseZone(zoneContent) {
   const lines = zoneContent.trim().split('\n');
-  const zoneRegex = /^ANZ\d{3}-\d{6}-$/;
+  const zoneRegex = /^[A-Z]{2}Z\d{3}(?:[->]\d{3})*-\d{6}-$/;
   if (lines.length < 3 || !zoneRegex.test(lines[0])) return null;
-  const zone = { id: lines[0].trim().slice(0, 6), name: lines[1].trim(), updateTime: lines[2].trim(), advisory: '', forecast: [] };
-  // Skip the area-wide synopsis block (its "name" is a timestamp, not a zone name)
-  if (/EDT|EST|AM|PM/.test(zone.name) && zone.name.length < 30) return null;
+  // The zone name can wrap over several lines; the issue-time line ends the header.
+  const timeIdx = lines.findIndex((l, i) => i > 0 && i < 8 && /^\d{3,4} [AP]M [A-Z]{3,4} /.test(l.trim()));
+  if (timeIdx < 2) return null; // no name before the time = the area-wide synopsis block
+  const name = lines.slice(1, timeIdx).map((l) => l.trim()).join(' ').replace(/-$/, '');
+  const zone = { id: lines[0].trim().slice(0, 6), name, updateTime: lines[timeIdx].trim(), advisory: '', forecast: [] };
   let currentDay = '', forecastText = '';
-  for (let i = 3; i < lines.length; i++) {
+  for (let i = timeIdx + 1; i < lines.length; i++) {
     const line = lines[i].trim();
     if (line.startsWith('...')) { zone.advisory = line.replace(/\./g, '').trim(); }
     else if (line.startsWith('.')) {
@@ -570,7 +624,7 @@ function parseZone(zoneContent) {
 }
 function renderZoneNav(zones) {
   const nav = $('zone-nav');
-  const def = Math.max(0, zones.findIndex((z) => z.id === state.loc.zone));
+  const def = Math.max(0, zones.findIndex((z) => z.id === (state.loc.zone || state.hereZone)));
   nav.innerHTML = `<label class="sr-only" for="zone-select">NWS zone</label><select id="zone-select" class="zone-select">
     ${zones.map((z, i) => `<option value="${i}" ${i === def ? 'selected' : ''}>${esc(z.name)}</option>`).join('')}</select>`;
   $('zone-select').addEventListener('change', (e) => showZone(parseInt(e.target.value, 10)));
@@ -846,15 +900,17 @@ async function loadAll() {
   $('refresh-btn').classList.add('busy');
   if (!state.data) renderHero(null);
 
+  const marineP = fetchMarine(loc);
   const [om, marine, tides, alerts, currentCp, obs] = await Promise.all([
     fetchOpenMeteo(loc).catch((e) => { console.error('open-meteo', e); return null; }),
-    fetchMarine(loc),
+    marineP,
     fetchTides(loc),
-    fetchAlerts(loc.zone),
+    loc.zone ? fetchAlerts('zone=' + loc.zone) : marineP.then((m) => fetchAlerts('point=' + seaPoint(m, loc))),
     loc.current ? fetchCurrent(loc.current) : Promise.resolve([]),
     fetchObs(loc.obs).catch(() => null),
   ]);
   if (loc !== state.loc) return; // location changed mid-flight; a newer load owns the screen
+  state.seaPoint = seaPoint(marine, loc);
 
   // Build the unified "now" snapshot
   const cur = om && om.current ? om.current : {};
@@ -892,8 +948,17 @@ async function loadAll() {
 
 async function loadMarineText() {
   if (state.forecastZones.length) return; // once
+  const loc = state.loc;
   try {
-    const text = await fetchCwfText();
+    let office = 'OKX';
+    if (loc.here) {
+      if (!state.data) await new Promise((r) => setTimeout(r, 1500)); // let the first load find the sea point
+      const mz = await fetchMarineZone(state.seaPoint || (loc.lat + ',' + loc.lon));
+      if (!mz || !mz.office) throw new Error('No NWS marine zone covers this spot.');
+      office = mz.office; state.hereZone = mz.zone;
+    }
+    const text = await fetchCwfText(office);
+    if (loc !== state.loc) return;
     state.forecastZones = parseForecast(text);
     if (!state.forecastZones.length) throw new Error('No zones parsed');
     $('marine-loading').hidden = true;
@@ -923,7 +988,7 @@ async function loadFishTab() {
   el.innerHTML = '<div class="small skeleton" style="padding:2rem 0;text-align:center">Loading multi-day outlook…</div>';
   const omUrl = 'https://api.open-meteo.com/v1/forecast?latitude=' + loc.lat + '&longitude=' + loc.lon +
     '&hourly=wind_speed_10m,wind_gusts_10m,wind_direction_10m,precipitation_probability,weather_code,cloud_cover,surface_pressure' +
-    '&wind_speed_unit=kn&timezone=America%2FNew_York&forecast_days=' + FISH_DAYS;
+    '&wind_speed_unit=kn&timezone=' + tzParam(loc) + '&forecast_days=' + FISH_DAYS;
   try {
     const [om, tides, currentCp] = await Promise.all([
       getJSON(omUrl),
@@ -967,25 +1032,59 @@ function renderFishTab(daily) {
 function changeLocation(loc) {
   state.loc = loc;
   $('location-select').value = loc.id;
+  $('location-name').textContent = loc.name;
   localStorage.setItem('mw-loc', loc.id);
   state.forecastZones = [];
   state.fishLoadedFor = null;
+  state.hereZone = null;
+  state.radarFor = null;
   $('marine-loading').hidden = false;
   $('forecast-container').hidden = true;
   $('marine-error').hidden = true;
   loadAll();
   if (state.tab === 'marine') loadMarineText();
   if (state.tab === 'fish') loadFishTab();
+  if (state.tab === 'maps') showMap(state.map || 'radar');
 }
 
+function savedHere() { try { return JSON.parse(localStorage.getItem('mw-here')); } catch (e) { return null; } }
+
 function buildLocationSelect() {
-  $('location-select').innerHTML = LOCATIONS.map((l) => `<option value="${l.id}">${l.name}</option>`).join('');
-  const saved = localStorage.getItem('mw-loc');
-  if (saved) {
-    const f = LOCATIONS.find((l) => l.id === saved);
-    if (f) { state.loc = f; $('location-select').value = f.id; }
-  }
-  $('location-select').addEventListener('change', (e) => changeLocation(LOCATIONS.find((l) => l.id === e.target.value) || LOCATIONS[0]));
+  $('location-select').innerHTML = LOCATIONS.map((l) => `<option value="${l.id}">${l.name}</option>`).join('') +
+    '<option value="here">My location</option>';
+  const saved = localStorage.getItem('mw-loc'), here = savedHere();
+  if (saved === 'here' && here && here.lat != null) state.loc = here;
+  else if (saved) state.loc = LOCATIONS.find((l) => l.id === saved) || state.loc;
+  $('location-select').value = state.loc.id;
+  $('location-name').textContent = state.loc.name;
+  $('location-select').addEventListener('change', (e) => {
+    if (e.target.value === 'here') locateMe();
+    else changeLocation(LOCATIONS.find((l) => l.id === e.target.value) || LOCATIONS[0]);
+  });
+}
+
+// Use the browser's position: weather comes straight from the coordinates, and
+// tides / current / water temp from the nearest NOAA stations.
+function locateMe() {
+  const fail = (msg) => {
+    $('geo-btn').classList.remove('busy');
+    $('location-select').value = state.loc.id;
+    $('updated-at').textContent = msg;
+  };
+  if (!navigator.geolocation) { fail('Location is not available in this browser'); return; }
+  $('geo-btn').classList.add('busy');
+  $('updated-at').textContent = 'Finding you…';
+  navigator.geolocation.getCurrentPosition(async (pos) => {
+    const { latitude, longitude } = pos.coords, prev = savedHere();
+    try {
+      // station lookups download big lists, so reuse the last result unless you have moved
+      const loc = prev && prev.lat != null && kmBetween(latitude, longitude, prev.lat, prev.lon) < 2 ? prev : await resolveHere(latitude, longitude);
+      localStorage.setItem('mw-here', JSON.stringify(loc));
+      $('geo-btn').classList.remove('busy');
+      changeLocation(loc);
+    } catch (e) { console.error('locate', e); fail('Could not set up your location'); }
+  }, (err) => fail(err && err.code === 1 ? 'Location permission denied' : 'Could not get your location'),
+  { timeout: 10000, maximumAge: 10 * 60000 });
 }
 
 const TABS = ['now', 'hourly', 'marine', 'maps', 'fish'];
@@ -1016,7 +1115,10 @@ function showMap(which) {
   $('map-radar').hidden = which !== 'radar';
   $('map-windy').hidden = which !== 'windy';
   const radar = $('radar-frame');
-  if (which === 'radar' && !radar.getAttribute('src')) radar.src = radar.dataset.src; // load on first view
+  if (which === 'radar' && state.radarFor !== state.loc.id) { // load on first view, re-centre when the location changes
+    state.radarFor = state.loc.id;
+    radar.src = `https://www.rainviewer.com/map.html?loc=${state.loc.lat},${state.loc.lon},8&oCS=1&c=3&o=83&lm=1&layer=radar&sm=1&sn=1`;
+  }
   if (which === 'windy') mountWindy();
   window.dispatchEvent(new Event('resize'));
 }
@@ -1048,25 +1150,12 @@ function setupTextSize() {
     const i = FONT_SIZES.indexOf(cur);
     const next = FONT_SIZES[(i + 1) % FONT_SIZES.length];
     document.documentElement.style.fontSize = next + 'px';
+    if (next > 16) document.documentElement.dataset.big = '1'; else delete document.documentElement.dataset.big;
     localStorage.setItem('mw-fontsize', String(next));
   });
 }
 
-function setupGeo() {
-  $('geo-btn').addEventListener('click', () => {
-    if (!navigator.geolocation) return;
-    navigator.geolocation.getCurrentPosition((pos) => {
-      const { latitude, longitude } = pos.coords;
-      // snap to nearest preset area
-      let best = LOCATIONS[0], bd = Infinity;
-      for (const l of LOCATIONS) {
-        const dist = (l.lat - latitude) ** 2 + (l.lon - longitude) ** 2;
-        if (dist < bd) { bd = dist; best = l; }
-      }
-      changeLocation(best);
-    }, () => {}, { timeout: 8000 });
-  });
-}
+function setupGeo() { $('geo-btn').addEventListener('click', locateMe); }
 
 /* ---------------- boot ---------------- */
 function boot() {
