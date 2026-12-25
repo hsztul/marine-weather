@@ -393,15 +393,47 @@ function tideModel(preds) {
 }
 function durTxt(ms) { const m = Math.round(ms / 60000); return (m >= 60 ? Math.floor(m / 60) + ' h ' : '') + (m % 60) + ' m'; }
 
+// Sun card: the day's arc over the horizon, where the sun is now, and the times that matter.
+function renderSun(loc) {
+  const card = $('sun-card'), now = Date.now(), rad = Math.PI / 180;
+  const sun = sunFor(now, loc), noon = (sun.sunrise + sun.sunset) / 2;
+  if (!isFinite(noon)) { card.innerHTML = '<div class="label">Sun</div><p class="small">No sunrise or sunset here today</p>'; return; }
+  const d0 = new Date(now); d0.setHours(0, 0, 0, 0);
+  const doy = Math.round((d0 - new Date(d0.getFullYear(), 0, 1)) / 86400000) + 1;
+  const dec = -23.44 * rad * Math.cos(2 * Math.PI * (doy + 10) / 365), lat = loc.lat * rad;
+  const alt = (ms) => Math.asin(Math.sin(lat) * Math.sin(dec) + Math.cos(lat) * Math.cos(dec) * Math.cos((ms - noon) / 3600000 * 15 * rad)) / rad;
+  // civil twilight (sun 6 degrees below the horizon) = usable first and last light
+  const cw = Math.acos(Math.max(-1, Math.min(1, (Math.sin(-6 * rad) - Math.sin(lat) * Math.sin(dec)) / (Math.cos(lat) * Math.cos(dec))))) / rad / 15 * 3600000;
+  const first = noon - cw, last = noon + cw, T = (ms) => fmtTime(new Date(ms));
+  const W = 318, HZ = 50, t0 = d0.getTime(), X = (ms) => ((ms - t0) / 86400000) * W;
+  const top = Math.max(5, alt(noon)), bot = Math.max(5, -alt(noon + 12 * 3600000));
+  const Y = (a) => (a >= 0 ? HZ - (a / top) * 40 : HZ + (-a / bot) * 9);
+  const seg = (from, to) => { let p = ''; for (let ms = from; ms <= to; ms += 10 * 60000) p += (p ? 'L' : 'M') + X(ms).toFixed(1) + ' ' + Y(alt(ms)).toFixed(1); return p + 'L' + X(to).toFixed(1) + ' ' + Y(alt(to)).toFixed(1); };
+  const day = seg(sun.sunrise, sun.sunset), up = now > sun.sunrise && now < sun.sunset;
+  const status = up ? `${durTxt(sun.sunset - now)} of daylight left`
+    : now <= sun.sunrise ? `Sunrise in ${durTxt(sun.sunrise - now)}`
+    : `Sunrise in ${durTxt(sunFor(now + 86400000, loc).sunrise - now)}`;
+  const m = moonInfo(new Date());
+  card.innerHTML = `
+    <div class="row"><span class="label">Sun</span><span class="small strong">${status}</span></div>
+    <svg class="tide-svg" viewBox="0 0 ${W} 86" role="img" aria-label="Sun path today. Sunrise ${T(sun.sunrise)}, sunset ${T(sun.sunset)}. ${status}">
+      <path d="${seg(t0, t0 + 86400000)}" fill="none" stroke="#fff" stroke-opacity="0.35" stroke-width="1.5" stroke-dasharray="2 4"/>
+      <path d="${day} Z" fill="#ffd27a" fill-opacity="0.2"/>
+      <path d="${day}" fill="none" stroke="#ffd27a" stroke-width="2" stroke-linecap="round"/>
+      <line x1="0" y1="${HZ}" x2="${W}" y2="${HZ}" stroke="#fff" stroke-opacity="0.5"/>
+      <circle cx="${X(now).toFixed(1)}" cy="${Y(alt(now)).toFixed(1)}" r="5.5" fill="${up ? '#ffd27a' : '#0a1a28'}" stroke="#fff" stroke-width="2"/>
+      <text x="${Math.max(48, X(sun.sunrise)).toFixed(0)}" y="82" text-anchor="middle">Sunrise ${T(sun.sunrise)}</text>
+      <text x="${Math.min(W - 46, X(sun.sunset)).toFixed(0)}" y="82" text-anchor="middle">Sunset ${T(sun.sunset)}</text>
+    </svg>
+    <div class="row rule small"><span>First light ${T(first)}</span><span>Last light ${T(last)}</span></div>
+    <div class="row rule small"><span>Day length ${durTxt(sun.sunset - sun.sunrise)}</span><span>${m.name}</span></div>`;
+}
+
 function renderTides(preds, cp, loc) {
   const card = $('tides-card'), now = Date.now(), tm = tideModel(preds);
   const next = tm.ev.filter((e) => e.t > now);
-  const sun = sunFor(now, loc);
-  const left = sun.sunset > now && now > sun.sunrise ? ((sun.sunset - now) / 3600000).toFixed(1) + ' h of light left'
-    : now <= sun.sunrise ? 'before sunrise' : 'after sunset';
-  const sunRow = `<div class="row rule small"><span>Sunrise ${fmtTime(new Date(sun.sunrise))} · Sunset ${fmtTime(new Date(sun.sunset))}</span><span>${left}</span></div>`;
   if (!next.length) {
-    card.innerHTML = `<div class="label">Tide${loc.tideName ? ' · ' + esc(loc.tideName) : ''}</div><p class="small">${loc.tide ? 'Tide data unavailable' : 'No NOAA tide station near this spot'}</p>${sunRow}`;
+    card.innerHTML = `<div class="label">Tide${loc.tideName ? ' · ' + esc(loc.tideName) : ''}</div><p class="small">${loc.tide ? 'Tide data unavailable' : 'No NOAA tide station near this spot'}</p>`;
     return;
   }
   // curve: 3 h back to 21 h ahead
@@ -444,7 +476,7 @@ function renderTides(preds, cp, loc) {
       <circle cx="${X(now).toFixed(1)}" cy="${Y(nowV).toFixed(1)}" r="5.5" fill="#5ee6c8" stroke="#fff" stroke-width="2"/>` : ''}
       ${labels}
     </svg>
-    ${curRow}${sunRow}
+    ${curRow}
     <button id="tides-toggle" class="link" aria-expanded="false">7-day tides ${CHEV}</button>
     <div id="tides-week" class="tide-week" hidden>${week}</div>`;
   $('tides-toggle').addEventListener('click', (e) => {
@@ -934,6 +966,7 @@ async function loadAll() {
   renderHero(d);
   renderNow(d);
   renderTides(tides, currentCp, loc);
+  renderSun(loc);
   const fishing = computeFishing(om, tides, currentCp, loc);
   renderBite(fishing);
   renderFishing(fishing);
