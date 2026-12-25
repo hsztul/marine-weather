@@ -118,6 +118,21 @@
     <footer>Data: NOAA / NWS · Open-Meteo · NOAA Tides &amp; Currents. Not for navigation.</footer>
   </div>
 
+  <dialog id="place-dialog" class="sheet" aria-labelledby="place-title">
+    <form id="place-form">
+      <h2 id="place-title">Find a place</h2>
+      <p id="place-msg" class="small"></p>
+      <div class="place-row">
+        <label class="sr-only" for="place-input">Harbor or town</label>
+        <input id="place-input" type="search" autocomplete="off" enterkeyhint="search" placeholder="Harbor or town, e.g. Newport, RI">
+        <button class="pill" type="submit">Search</button>
+      </div>
+      <div id="place-results"></div>
+      <p class="note">Wind and waves work anywhere. Tides, alerts and the forecast text need US coastal waters.</p>
+      <button class="link" type="button" id="place-close">Cancel</button>
+    </form>
+  </dialog>
+
   <nav class="tabs" aria-label="Sections">
     <button class="tab-btn" data-tab="now">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9c3-3 5-3 8 0s5 3 8 0 3-2 4-2M2 16c3-3 5-3 8 0s5 3 8 0 3-2 4-2"/></svg>Now

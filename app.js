@@ -155,7 +155,7 @@ async function nearestStation(type, lat, lon, maxKm, keep) {
 }
 // Build a location like the presets from a lat/lon: nearest tide-prediction,
 // tidal-current and water-temperature stations (each only if reasonably close).
-async function resolveHere(lat, lon) {
+async function resolveHere(lat, lon, label) {
   const [tide, cur, obs] = await Promise.all([
     nearestStation('tidepredictions', lat, lon, 80),
     nearestStation('currentpredictions', lat, lon, 30, (st) => st.type !== 'W'), // W = weak/variable, no predictions
@@ -163,7 +163,7 @@ async function resolveHere(lat, lon) {
   ]);
   return {
     id: 'here', here: true, lat: +lat.toFixed(3), lon: +lon.toFixed(3), zone: null,
-    name: tide ? 'Near ' + tide.name : 'My location',
+    name: label || (tide ? 'Near ' + tide.name : 'My location'), gps: !label,
     tide: tide && tide.id, tideName: tide ? tide.name : '',
     current: cur && cur.id, currentName: cur ? cur.name : '',
     obs: obs && obs.id, obsName: obs ? obs.name : '',
@@ -1051,7 +1051,7 @@ function savedHere() { try { return JSON.parse(localStorage.getItem('mw-here'));
 
 function buildLocationSelect() {
   $('location-select').innerHTML = LOCATIONS.map((l) => `<option value="${l.id}">${l.name}</option>`).join('') +
-    '<option value="here">My location</option>';
+    '<option value="here">My location</option><option value="search">Search for a place…</option>';
   const saved = localStorage.getItem('mw-loc'), here = savedHere();
   if (saved === 'here' && here && here.lat != null) state.loc = here;
   else if (saved) state.loc = LOCATIONS.find((l) => l.id === saved) || state.loc;
@@ -1059,6 +1059,7 @@ function buildLocationSelect() {
   $('location-name').textContent = state.loc.name;
   $('location-select').addEventListener('change', (e) => {
     if (e.target.value === 'here') locateMe();
+    else if (e.target.value === 'search') openPlaceSearch('');
     else changeLocation(LOCATIONS.find((l) => l.id === e.target.value) || LOCATIONS[0]);
   });
 }
@@ -1069,7 +1070,8 @@ function locateMe() {
   const fail = (msg) => {
     $('geo-btn').classList.remove('busy');
     $('location-select').value = state.loc.id;
-    $('updated-at').textContent = msg;
+    updateTimestamp();
+    openPlaceSearch(msg + '. You can search for a place instead.'); // works without the permission
   };
   if (!navigator.geolocation) { fail('Location is not available in this browser'); return; }
   $('geo-btn').classList.add('busy');
@@ -1078,7 +1080,7 @@ function locateMe() {
     const { latitude, longitude } = pos.coords, prev = savedHere();
     try {
       // station lookups download big lists, so reuse the last result unless you have moved
-      const loc = prev && prev.lat != null && kmBetween(latitude, longitude, prev.lat, prev.lon) < 2 ? prev : await resolveHere(latitude, longitude);
+      const loc = prev && prev.gps && kmBetween(latitude, longitude, prev.lat, prev.lon) < 2 ? prev : await resolveHere(latitude, longitude);
       localStorage.setItem('mw-here', JSON.stringify(loc));
       $('geo-btn').classList.remove('busy');
       changeLocation(loc);
@@ -1157,12 +1159,61 @@ function setupTextSize() {
 
 function setupGeo() { $('geo-btn').addEventListener('click', locateMe); }
 
+/* ---------------- place search (no location permission needed) ---------------- */
+const US_STATES = { AL: 'Alabama', AK: 'Alaska', CA: 'California', CT: 'Connecticut', DE: 'Delaware', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii',
+  LA: 'Louisiana', ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MS: 'Mississippi', NH: 'New Hampshire', NJ: 'New Jersey', NY: 'New York',
+  NC: 'North Carolina', OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina', TX: 'Texas', VA: 'Virginia', WA: 'Washington',
+  MI: 'Michigan', OH: 'Ohio', IL: 'Illinois', WI: 'Wisconsin', MN: 'Minnesota', IN: 'Indiana', VT: 'Vermont', PR: 'Puerto Rico' };
+function openPlaceSearch(msg) {
+  $('location-select').value = state.loc.id;
+  $('place-msg').textContent = msg || '';
+  $('place-results').innerHTML = '';
+  const dlg = $('place-dialog');
+  if (!dlg.open) dlg.showModal();
+  $('place-input').focus();
+}
+async function searchPlaces(q) {
+  const [name, hintRaw] = q.split(',').map((x) => x.trim());
+  if (!name) return [];
+  const d = await getJSON('https://geocoding-api.open-meteo.com/v1/search?count=20&language=en&format=json&name=' + encodeURIComponent(name));
+  let hits = d.results || [];
+  if (hintRaw) { // "Newport, RI" -> prefer matches in that state/region/country
+    const hint = (US_STATES[hintRaw.toUpperCase()] || hintRaw).toLowerCase();
+    const f = hits.filter((r) => [r.admin1, r.country, r.country_code].some((v) => v && v.toLowerCase().startsWith(hint)));
+    if (f.length) hits = f;
+  }
+  return hits.slice(0, 6);
+}
+function setupPlaceSearch() {
+  const out = $('place-results');
+  $('place-close').addEventListener('click', () => $('place-dialog').close());
+  $('place-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    out.innerHTML = '<p class="small skeleton">Searching…</p>';
+    let hits;
+    try { hits = await searchPlaces($('place-input').value); } catch (err) { console.error('geocode', err); out.innerHTML = '<p class="small">Search is unavailable right now.</p>'; return; }
+    if (!hits.length) { out.innerHTML = '<p class="small">No places found. Try just the town name.</p>'; return; }
+    out.innerHTML = hits.map((r, i) => `<button type="button" class="place-hit" data-i="${i}">${esc(r.name)}<span>${esc([r.admin1, r.country].filter(Boolean).join(', '))}</span></button>`).join('');
+    out.querySelectorAll('.place-hit').forEach((b) => b.addEventListener('click', async () => {
+      const r = hits[+b.dataset.i];
+      out.innerHTML = '<p class="small skeleton">Finding the nearest tide and current stations…</p>';
+      try {
+        const loc = await resolveHere(r.latitude, r.longitude, r.name);
+        localStorage.setItem('mw-here', JSON.stringify(loc));
+        $('place-dialog').close();
+        changeLocation(loc);
+      } catch (err) { console.error('place', err); out.innerHTML = '<p class="small">Could not set up that place.</p>'; }
+    }));
+  });
+}
+
 /* ---------------- boot ---------------- */
 function boot() {
   buildLocationSelect();
   setupTabs();
   setupTextSize();
   setupGeo();
+  setupPlaceSearch();
   $('refresh-btn').addEventListener('click', loadAll);
   loadAll();
   setInterval(updateTimestamp, 30000);
